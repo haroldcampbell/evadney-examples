@@ -1,23 +1,21 @@
 # Axiom examples
 
-Larger programs written in [Axiom](../axiom-lang/README.md), kept apart
+Larger programs written in [Axiom](https://github.com/haroldcampbell/axiom-lang), kept apart
 from the toolchain. Each project is a complete Axiom package that you can
 build, run and test with an installed Axiom release.
 
 Small, single-purpose examples of one language feature stay in the
 toolchain repository under
-[`axiom-lang/lang-examples`](../axiom-lang/lang-examples/).
+[`axiom-lang/lang-examples`](https://github.com/haroldcampbell/axiom-lang/tree/main/lang-examples).
 
 ## Projects
 
 | Project | What it shows | Spec |
 | --- | --- | --- |
-| [`html-views`](html-views/) | A bounded HTML template renderer with layouts, named slots and partials, strict view data, context-aware escaping, and `check` and `preview` commands. | [P002 · HTML views](../specs/product-completed/p002-html-views/milestone.md) |
+| [`html-views`](html-views/) | A bounded HTML template renderer with layouts, named slots and partials, strict view data, context-aware escaping, and `check` and `preview` commands. | P002 · HTML views |
 
-The `ax-*` products planned in
-[`specs/product-planned`](../specs/product-planned/README.md), such as
-P020 · ax-adr and P022 · ax-hub, will be built here unless a product's
-spec chooses its own repository.
+The planned `ax-*` products, such as P020 · ax-adr and P022 · ax-hub, will
+be built here unless a product's spec chooses its own repository.
 
 ## Layout
 
@@ -48,7 +46,9 @@ axiom-examples/
 
 ## Build and run
 
-Use the active release from the toolchain checkout. From this folder:
+Use an installed Axiom release. With `axiom-lang` checked out next to this
+repository, its active release is `../axiom-lang/release/current/bin/axiom`.
+From this folder:
 
 ```sh
 AXIOM=../axiom-lang/release/current/bin/axiom
