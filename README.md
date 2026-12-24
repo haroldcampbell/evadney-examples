@@ -21,11 +21,30 @@ spec chooses its own repository.
 
 ## Layout
 
-- One folder per project, each with its own `axiom.json`. The folder name
-  is the project's name, such as `html-views`; its package name uses `_`,
-  such as `axiom.local/html_views`.
-- `test/` holds one test file per project, named `<project>_test.ax`, and
-  `test/fixtures/` holds the extra sources those tests stage.
+Each project is one folder, an Axiom package with its tests beside its
+source:
+
+```text
+axiom-examples/
+  html-views/
+    axiom.json
+    src/
+    tests/
+      html_views_test.ax
+      fixtures/
+  ax-<name>/
+    axiom.json
+    src/
+    tests/
+```
+
+- The folder name is the project's name, such as `html-views`; its package
+  name uses `_`, such as `axiom.local/html_views`.
+- `tests/` holds the project's `*_test.ax` files, and `tests/fixtures/`
+  the extra sources they stage. Tests stage files by their path from this
+  repository's root, such as `html-views/tests/fixtures/limits.ax`.
+- `axiom.json` names `src` as the source folder, so `tests/` is not part of
+  the package.
 
 ## Build and run
 
@@ -40,8 +59,11 @@ $AXIOM run views.axb -- preview html-views/examples/templates index html-views/e
 
 ## Test
 
+From this folder, run every project's tests, or one project's:
+
 ```sh
-$AXIOM test --fixtures "$PWD" test
+$AXIOM test --fixtures "$PWD" .
+$AXIOM test --fixtures "$PWD" html-views/tests
 ```
 
 These tests are not part of the toolchain's release qualification. When a

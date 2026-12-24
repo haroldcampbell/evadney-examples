@@ -114,7 +114,7 @@ fn TestP002InstalledCheckAndPreview() {
 fn TestP002PreparedGraphAndSharedLimits() {
     stage()
     require(raw.Remove("views/src/main.ax"), "remove command entry from scratch package")
-    require(test.StageFixture("test/fixtures/html-views-limits.ax", "views/src/main.ax"), "stage limit probe")
+    require(test.StageFixture("html-views/tests/fixtures/limits.ax", "views/src/main.ax"), "stage limit probe")
     build()
     success(test.RunAxiom([]text{"run", "views.axb"}), "limits and prepared bytes verified\n")
 }
