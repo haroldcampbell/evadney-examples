@@ -45,7 +45,7 @@ fn nodeError(template text, start int, end int) -> RenderError{
 }
 
 fn reportAt(origin RenderError, kind text, detail text, trace[] text) -> RenderError{
-	let result RenderError = failure(kind, origin.File, origin.Start, origin.End, detail)
+	var result RenderError = failure(kind, origin.File, origin.Start, origin.End, detail)
 	result.Trace = [] text { trace...}
 	return result
 }
@@ -78,7 +78,7 @@ fn buildPath(root text, id text) -> (text, text) {
 	return "", "invalid-path"
 }
 
-fn load(graph Graph, id text, origin RenderError, trace[] text) -> (Template, RenderError) {
+fn load(graph mut Graph, id text, origin RenderError, trace[] text) -> (Template, RenderError) {
 	let cached, loaded = graph.Templates[id]
 	if loaded { return cached, noError()}
 	let filename, problem = buildPath(graph.Root, id)
@@ -103,7 +103,7 @@ fn load(graph Graph, id text, origin RenderError, trace[] text) -> (Template, Re
 	if len(source) > graph.Limits.InputBytes - graph.Input{
 		return Template{}, reportAt(origin, "limit", "aggregate template bytes", trace)
 	}
-	let parsed, err = parseTemplate(id, source)
+	var parsed, err = parseTemplate(id, source)
 	if err.Kind != "" {
 		err.Trace = [] text { trace...}
 		return Template{}, err
@@ -123,14 +123,14 @@ fn documentMarkup(value text) -> bool {
 	return listed("|html|head|body|", lower(value[start: end]))
 }
 
-fn walkNodes(graph Graph, template Template, nodes mut []Node, role text, top bool, trace[] text) -> RenderError{
+fn walkNodes(graph mut Graph, template Template, nodes mut []Node, role text, top bool, trace[] text) -> RenderError{
 	for i := 0; i < len(nodes); i ++ {
 		let node Node = nodes[i]
 		if node.Kind == "literal" && (role == "partial" || ! top) && documentMarkup(node.Value) {
 			return reportAt(nodeError(template.ID, node.Start, node.End), "context", "document markup in a fragment", trace)
 		} else if node.Kind == "include" {
 			let origin RenderError = nodeError(template.ID, node.Start, node.End)
-			let err RenderError = visit(graph, node.Name, "partial", origin, trace)
+			let err RenderError = visit(mut graph, node.Name, "partial", origin, trace)
 			if err.Kind != "" { return err}
 		} else if node.Kind == "slot" {
 			if role != "layout" || ! top {
@@ -145,19 +145,19 @@ fn walkNodes(graph Graph, template Template, nodes mut []Node, role text, top bo
 		} else if node.Kind == "extends" || node.Kind == "fill" {
 			return reportAt(nodeError(template.ID, node.Start, node.End), "layout", "misplaced " + node.Kind, trace)
 		} else if node.Kind == "if" || node.Kind == "for" {
-			let body RenderError = walkNodes(graph, template, mut node.Body, role, false, trace)
+			let body RenderError = walkNodes(mut graph, template, mut node.Body, role, false, trace)
 			if body.Kind != "" { return body}
-			let other RenderError = walkNodes(graph, template, mut node.Other, role, false, trace)
+			let other RenderError = walkNodes(mut graph, template, mut node.Other, role, false, trace)
 			if other.Kind != "" { return other}
 		}
 	}
 	return noError()
 }
 
-fn extending(graph Graph, page Template, first int, trace[] text) -> RenderError{
+fn extending(graph mut Graph, page Template, first int, trace[] text) -> RenderError{
 	let extends Node = page.Nodes[first]
 	graph.Layout = extends.Name
-	let layoutError RenderError = visit(graph, extends.Name, "layout", nodeError(page.ID, extends.Start, extends.End), trace)
+	let layoutError RenderError = visit(mut graph, extends.Name, "layout", nodeError(page.ID, extends.Start, extends.End), trace)
 	if layoutError.Kind != "" { return layoutError}
 	for i := first + 1; i < len(page.Nodes); i ++ {
 		let node Node = page.Nodes[i]
@@ -173,7 +173,7 @@ fn extending(graph Graph, page Template, first int, trace[] text) -> RenderError
 			return reportAt(at, "unknown-slot", node.Value + " in " + graph.Layout + ".html", trace)
 		}
 		graph.Fills[node.Value] = node
-		let fillError RenderError = walkNodes(graph, page, mut node.Body, "page", false, trace)
+		let fillError RenderError = walkNodes(mut graph, page, mut node.Body, "page", false, trace)
 		if fillError.Kind != "" { return fillError}
 	}
 	let layout Template = graph.Templates[graph.Layout]
@@ -190,30 +190,30 @@ fn extending(graph Graph, page Template, first int, trace[] text) -> RenderError
 	return noError()
 }
 
-fn visit(graph Graph, id text, role text, origin RenderError, ancestors[] text) -> RenderError{
+fn visit(graph mut Graph, id text, role text, origin RenderError, ancestors[] text) -> RenderError{
 	let trace[] text = enter(ancestors, id)
 	if len(trace) > graph.Limits.Depth{ return reportAt(origin, "limit", "graph depth", trace)}
 	if graph.Active[id]{ return reportAt(origin, "cycle", id, trace)}
 	if role == "partial" && graph.CheckedPartial[id] >= len(trace) { return noError()}
-	let template, err = load(graph, id, origin, trace)
+	let template, err = load(mut graph, id, origin, trace)
 	if err.Kind != "" { return err}
 	graph.Active[id] = true
-	let result RenderError = checkTemplate(graph, template, role, trace)
+	let result RenderError = checkTemplate(mut graph, template, role, trace)
 	graph.Active[id] = false
 	if result.Kind == "" && role == "partial" { graph.CheckedPartial[id] = len(trace)}
 	return result
 }
 
-fn checkTemplate(graph Graph, template Template, role text, trace[] text) -> RenderError{
+fn checkTemplate(graph mut Graph, template Template, role text, trace[] text) -> RenderError{
 	if role == "page" {
 		var first int = 0
 		for first < len(template.Nodes) && template.Nodes[first].Kind == "literal" &&
 		trim(template.Nodes[first].Value) == "" { first ++}
 		if first < len(template.Nodes) && template.Nodes[first].Kind == "extends" {
-			return extending(graph, template, first, trace)
+			return extending(mut graph, template, first, trace)
 		}
 	}
-	return walkNodes(graph, template, mut template.Nodes, role, true, trace)
+	return walkNodes(mut graph, template, mut template.Nodes, role, true, trace)
 }
 
 fn Prepare(root text, entry text, limits Limits) -> (Graph, RenderError) {
@@ -222,10 +222,10 @@ fn Prepare(root text, entry text, limits Limits) -> (Graph, RenderError) {
 	if raw.PathKind(clean) != "directory" { return Graph{}, failure("io", clean, 0, 0, "expected a template root directory")}
 	let snapshot Limits = Limits{ FileBytes: limits.FileBytes, InputBytes: limits.InputBytes,
 		Files: limits.Files, Depth: limits.Depth, Steps: limits.Steps, OutputBytes: limits.OutputBytes}
-	let graph Graph = Graph{ Root: clean, Entry: entry, Layout: "", Limits: snapshot,
+	var graph Graph = Graph{ Root: clean, Entry: entry, Layout: "", Limits: snapshot,
 		Templates: make(map[text] Template), Active: make(map[text] bool), CheckedPartial: make(map[text] int),
 		Fills: make(map[text] Node), Slots: make(map[text] Node), Count: 0, Input: 0}
-	let err RenderError = visit(graph, entry, "page", failure("", entry + ".html", 0, 0, ""), [] text {})
+	let err RenderError = visit(mut graph, entry, "page", failure("", entry + ".html", 0, 0, ""), [] text {})
 	if err.Kind != "" { return Graph{}, err}
 	return graph, noError()
 }

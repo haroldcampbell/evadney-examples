@@ -24,7 +24,7 @@ type DataBudget struct {
 	Count int
 }
 
-fn supportedData(value json.Value, budget DataBudget, depth int) -> bool {
+fn supportedData(value json.Value, budget mut DataBudget, depth int) -> bool {
 	budget.Count ++
 	if depth > 32 || budget.Count > 4096 { return false}
 	if value.Kind == json.Kind.String || value.Kind == json.Kind.Boolean || value.Kind == json.Kind.Null{
@@ -33,7 +33,7 @@ fn supportedData(value json.Value, budget DataBudget, depth int) -> bool {
 	if value.Kind != json.Kind.Array && value.Kind != json.Kind.Object{ return false}
 	if value.Kind == json.Kind.Object && len(value.Names) != len(value.Values) { return false}
 	for i := 0; i < len(value.Values); i ++ {
-		if ! supportedData(value.Values[i], budget, depth + 1) { return false}
+		if ! supportedData(value.Values[i], mut budget, depth + 1) { return false}
 	}
 	return true
 }
@@ -61,7 +61,7 @@ fn field(scope Scope, path text) -> (json.Value, text) {
 	return item, ""
 }
 
-fn emit(state RenderState, value text) -> bool {
+fn emit(state mut RenderState, value text) -> bool {
 	if len(value) > state.Graph.Limits.OutputBytes - state.Bytes{ return false}
 	for i := 0; i < len(value); i ++ { state.Output[state.Bytes + i] = value[i]}
 	state.Bytes += len(value)
@@ -78,20 +78,20 @@ fn escapeCode(value byte, quote byte) -> text {
 	return ""
 }
 
-fn emitEscaped(state RenderState, value text, quote byte) -> bool {
+fn emitEscaped(state mut RenderState, value text, quote byte) -> bool {
 	if len(value) > state.Graph.Limits.OutputBytes - state.Bytes{ return false}
 	var first int = 0
 	for i := 0; i < len(value); i ++ {
 		let code text = escapeCode(value[i], quote)
 		if code != "" {
-			if ! emit(state, value[first: i]) || ! emit(state, code) { return false}
+			if ! emit(mut state, value[first: i]) || ! emit(mut state, code) { return false}
 			first = i + 1
 		}
 	}
-	return emit(state, value[first:])
+	return emit(mut state, value[first:])
 }
 
-fn charge(state RenderState) -> bool {
+fn charge(state mut RenderState) -> bool {
 	if state.Steps == state.Graph.Limits.Steps{ return false}
 	state.Steps ++
 	return true
@@ -104,17 +104,17 @@ fn bind(scope Scope, name text, value json.Value) -> Scope{
 	return Scope{ Root: scope.Root, Locals: local}
 }
 
-fn evalNode(state RenderState, id text, nodes[] Node, index int, scope Scope, trace[] text) -> RenderError{
+fn evalNode(state mut RenderState, id text, nodes[] Node, index int, scope Scope, trace[] text) -> RenderError{
 	let node Node = nodes[index]
 	let at RenderError = nodeError(id, node.Start, node.End)
-	if ! charge(state) { return reportAt(at, "limit", "render steps", trace)}
+	if ! charge(mut state) { return reportAt(at, "limit", "render steps", trace)}
 	if node.Kind == "literal" {
-		if ! emit(state, node.Value) { return reportAt(at, "limit", "output bytes", trace)}
+		if ! emit(mut state, node.Value) { return reportAt(at, "limit", "output bytes", trace)}
 		return noError()
 	}
 	if node.Kind == "slot" {
 		let fill Node = state.Graph.Fills[node.Value]
-		return evalNodes(state, state.Graph.Entry, fill.Body, scope, enter(trace, state.Graph.Entry))
+		return evalNodes(mut state, state.Graph.Entry, fill.Body, scope, enter(trace, state.Graph.Entry))
 	}
 	let value, problem = field(scope, node.Value)
 	if problem != "" { return reportAt(at, problem, node.Value, trace)}
@@ -123,49 +123,50 @@ fn evalNode(state RenderState, id text, nodes[] Node, index int, scope Scope, tr
 		if ! text.ValidUTF8(value.Scalar) || text.Contains(value.Scalar, "\x00") {
 			return reportAt(at, "encoding", node.Value, trace)
 		}
-		if ! emitEscaped(state, value.Scalar, node.Quote) { return reportAt(at, "limit", "output bytes", trace)}
+		if ! emitEscaped(mut state, value.Scalar, node.Quote) { return reportAt(at, "limit", "output bytes", trace)}
 	} else if node.Kind == "if" {
 		if value.Kind != json.Kind.Boolean{ return reportAt(at, "wrong-type", "expected Boolean at " + node.Value, trace)}
-		if value.Truth{ return evalNodes(state, id, node.Body, scope, trace)}
-		return evalNodes(state, id, node.Other, scope, trace)
+		if value.Truth{ return evalNodes(mut state, id, node.Body, scope, trace)}
+		return evalNodes(mut state, id, node.Other, scope, trace)
 	} else if node.Kind == "for" {
 		if value.Kind != json.Kind.Array{ return reportAt(at, "wrong-type", "expected list at " + node.Value, trace)}
 		for i := 0; i < len(value.Values); i ++ {
-			if ! charge(state) { return reportAt(at, "limit", "render steps", trace)}
+			if ! charge(mut state) { return reportAt(at, "limit", "render steps", trace)}
 			let local Scope = bind(scope, node.Name, value.Values[i])
-			let err RenderError = evalNodes(state, id, node.Body, local, trace)
+			let err RenderError = evalNodes(mut state, id, node.Body, local, trace)
 			if err.Kind != "" { return err}
 		}
 	} else if node.Kind == "include" {
 		if value.Kind != json.Kind.Object{ return reportAt(at, "wrong-type", "expected record at " + node.Value, trace)}
-		return evalNodes(state, node.Name, state.Graph.Templates[node.Name].Nodes,
+		return evalNodes(mut state, node.Name, state.Graph.Templates[node.Name].Nodes,
 		Scope{ Root: value, Locals: [] Binding{}}, enter(trace, node.Name))
 	}
 	return noError()
 }
 
-fn evalNodes(state RenderState, id text, nodes[] Node, scope Scope, trace[] text) -> RenderError{
+fn evalNodes(state mut RenderState, id text, nodes[] Node, scope Scope, trace[] text) -> RenderError{
 	for i := 0; i < len(nodes); i ++ {
-		let err RenderError = evalNode(state, id, nodes, i, scope, trace)
+		let err RenderError = evalNode(mut state, id, nodes, i, scope, trace)
 		if err.Kind != "" { return err}
 	}
 	return noError()
 }
 
 fn Render(graph Graph, data json.Value) -> (text, RenderError) {
-	if data.Kind != json.Kind.Object || ! supportedData(data, DataBudget{ Count: 0}, 0) {
+	var budget DataBudget = DataBudget{ Count: 0}
+	if data.Kind != json.Kind.Object || ! supportedData(data, mut budget, 0) {
 		return "", failure("invalid-data", "", 0, 0, "expected a record of text, Boolean, lists, records, or null")
 	}
 	let output, allocated = collections.Resize(nil, graph.Limits.OutputBytes)
 	if ! allocated { return "", failure("limit", graph.Entry + ".html", 0, 0, "output bytes")}
-	let state RenderState = RenderState{ Graph: graph, Output: output, Bytes: 0, Steps: 0}
+	var state RenderState = RenderState{ Graph: graph, Output: output, Bytes: 0, Steps: 0}
 	var id text = graph.Entry
 	var trace[] text = [] text { graph.Entry + ".html"}
 	if graph.Layout != "" {
 		id = graph.Layout
 		trace = enter(trace, id)
 	}
-	let err RenderError = evalNodes(state, id, graph.Templates[id].Nodes,
+	let err RenderError = evalNodes(mut state, id, graph.Templates[id].Nodes,
 	Scope{ Root: data, Locals: [] Binding{}}, trace)
 	if err.Kind != "" { return "", err}
 	return text(state.Output[: state.Bytes]), noError()

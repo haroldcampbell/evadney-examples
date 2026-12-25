@@ -16,7 +16,7 @@ fn limitError(err views.RenderError, detail text) -> bool {
 fn templates() -> bool {
     let page text = "{% include \"post\" with post %}{% include \"post\" with post %}"
     if !write("index", page) || !write("post", "<em>ok</em>") { return false }
-    let limits views.Limits = views.DefaultLimits()
+    var limits views.Limits = views.DefaultLimits()
     limits.FileBytes = len(page)
     limits.Files = 2
     limits.Depth = 2
@@ -51,7 +51,7 @@ fn budgets() -> bool {
     if !write("escape", "{{ value }}") || !write("loop", "{% for item in items %}{% endfor %}") { return false }
     let model, parsed = json.Parse("{\"value\":\"&\",\"items\":[true,true,true]}", json.DefaultLimits())
     if parsed != json.Status.Ok { return false }
-    let limits views.Limits = views.DefaultLimits()
+    var limits views.Limits = views.DefaultLimits()
     limits.OutputBytes = 5
     let exactOutputGraph, exactOutputPrepared = views.Prepare("templates", "escape", limits)
     let exactOutput, exactOutputError = views.Render(exactOutputGraph, model)

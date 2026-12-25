@@ -65,25 +65,25 @@ fn valueAllowed(elements []text) -> bool {
     return !listed("|html|head|", elements[len(elements) - 1])
 }
 
-fn markupError(parser Parser, start int, detail text) {
+fn markupError(parser mut Parser, start int, detail text) {
     var end int = parser.At
     if end <= start { end = start + 1 }
-    fail(parser, "context", start, end, detail)
+    fail(mut parser, "context", start, end, detail)
 }
 
-fn unsupportedToken(parser Parser, detail text) {
+fn unsupportedToken(parser mut Parser, detail text) {
     let start int = parser.At
     var closing text = "}}"
     if starts(parser.Source, start, "{%") { closing = "%}" }
-    let ignored, end = readToken(parser, closing)
-    fail(parser, "context", start, end, detail)
+    let ignored, end = readToken(mut parser, closing)
+    fail(mut parser, "context", start, end, detail)
 }
 
 fn tokenAt(source text, at int) -> bool {
     return starts(source, at, "{{") || starts(source, at, "{%")
 }
 
-fn readComment(parser Parser) -> bool {
+fn readComment(parser mut Parser) -> bool {
     let start int = parser.At
     parser.At += 4
     for parser.At < len(parser.Source) {
@@ -92,20 +92,20 @@ fn readComment(parser Parser) -> bool {
             return true
         }
         if tokenAt(parser.Source, parser.At) {
-            unsupportedToken(parser, "template token in an HTML comment")
+            unsupportedToken(mut parser, "template token in an HTML comment")
             return false
         }
         if starts(parser.Source, parser.At, "--") || parser.Source[parser.At] == '<' {
-            markupError(parser, start, "ambiguous HTML comment")
+            markupError(mut parser, start, "ambiguous HTML comment")
             return false
         }
         parser.At++
     }
-    markupError(parser, start, "unclosed HTML comment")
+    markupError(mut parser, start, "unclosed HTML comment")
     return false
 }
 
-fn readAttributes(parser Parser, name text, start int) -> []Node {
+fn readAttributes(parser mut Parser, name text, start int) -> []Node {
     var nodes []Node = []Node{}
     var literalStart int = start
     let source text = parser.Source
@@ -121,18 +121,18 @@ fn readAttributes(parser Parser, name text, start int) -> []Node {
             return append(nodes, literal(parser, literalStart, parser.At))
         }
         if tokenAt(source, parser.At) {
-            unsupportedToken(parser, "template token in an attribute name")
+            unsupportedToken(mut parser, "template token in an attribute name")
             break
         }
         let first int = parser.At
         parser.At = nameEnd(source, first)
         if parser.At == first || !separated {
-            markupError(parser, first, "expected an attribute name")
+            markupError(mut parser, first, "expected an attribute name")
             break
         }
         let attribute text = lower(source[first:parser.At])
         if seen[attribute] {
-            markupError(parser, first, "duplicate attribute")
+            markupError(mut parser, first, "duplicate attribute")
             break
         }
         seen[attribute] = true
@@ -141,7 +141,7 @@ fn readAttributes(parser Parser, name text, start int) -> []Node {
         parser.At = skipSpace(source, equals + 1)
         if parser.At == len(source) { break }
         if tokenAt(source, parser.At) {
-            unsupportedToken(parser, "template token in an unquoted attribute")
+            unsupportedToken(mut parser, "template token in an unquoted attribute")
             break
         }
         let quote byte = source[parser.At]
@@ -149,12 +149,12 @@ fn readAttributes(parser Parser, name text, start int) -> []Node {
             // Scan the invalid unquoted value to locate any template token.
             for parser.At < len(source) && !space(source[parser.At]) && source[parser.At] != '>' {
                 if tokenAt(source, parser.At) {
-                    unsupportedToken(parser, "template token in an unquoted attribute")
+                    unsupportedToken(mut parser, "template token in an unquoted attribute")
                     break
                 }
                 parser.At++
             }
-            markupError(parser, first, "attribute values must be quoted")
+            markupError(mut parser, first, "attribute values must be quoted")
             break
         }
         parser.At++
@@ -162,11 +162,11 @@ fn readAttributes(parser Parser, name text, start int) -> []Node {
             if tokenAt(source, parser.At) {
                 if !starts(source, parser.At, "{{") || !(attribute == "title" || attribute == "aria-label") ||
                     !normalElement(name) && !listed("|br|hr|img|", name) || name == "head" || name == "html" {
-                    unsupportedToken(parser, "template token in an unsupported attribute")
+                    unsupportedToken(mut parser, "template token in an unsupported attribute")
                     break
                 }
                 nodes = append(nodes, literal(parser, literalStart, parser.At))
-                nodes = append(nodes, readValue(parser, quote))
+                nodes = append(nodes, readValue(mut parser, quote))
                 literalStart = parser.At
             } else {
                 parser.At++
@@ -175,15 +175,15 @@ fn readAttributes(parser Parser, name text, start int) -> []Node {
         if parser.At == len(source) { break }
         parser.At++
     }
-    markupError(parser, start, "unclosed HTML tag")
+    markupError(mut parser, start, "unclosed HTML tag")
     return nodes
 }
 
-fn readMarkup(parser Parser, floor int) -> []Node {
+fn readMarkup(parser mut Parser, floor int) -> []Node {
     let source text = parser.Source
     let start int = parser.At
     if starts(source, start, "<!--") {
-        readComment(parser)
+        readComment(mut parser)
         return []Node{literal(parser, start, parser.At)}
     }
     if starts(source, start, "<!doctype html>") && len(parser.Elements) == 0 {
@@ -197,7 +197,7 @@ fn readMarkup(parser Parser, floor int) -> []Node {
     parser.At = nameEnd(source, first)
     let name text = lower(source[first:parser.At])
     if tokenAt(source, parser.At) {
-        unsupportedToken(parser, "template token in an HTML tag name")
+        unsupportedToken(mut parser, "template token in an HTML tag name")
         return []Node{}
     }
     if !normalElement(name) && !voidElement(name) {
@@ -209,13 +209,13 @@ fn readMarkup(parser Parser, floor int) -> []Node {
             if status == text.IndexStatus.Found { stop = end }
             for parser.At < stop {
                 if tokenAt(source, parser.At) {
-                    unsupportedToken(parser, "template token in unsupported HTML content")
+                    unsupportedToken(mut parser, "template token in unsupported HTML content")
                     return []Node{}
                 }
                 parser.At++
             }
         }
-        markupError(parser, start, "unsupported HTML element " + name)
+        markupError(mut parser, start, "unsupported HTML element " + name)
         return []Node{}
     }
     if closing {
@@ -223,7 +223,7 @@ fn readMarkup(parser Parser, floor int) -> []Node {
         parser.At = skipSpace(source, parser.At)
         if count <= floor || parser.Elements[count - 1] != name ||
             parser.At == len(source) || source[parser.At] != '>' {
-            markupError(parser, start, "unexpected closing HTML tag " + name)
+            markupError(mut parser, start, "unexpected closing HTML tag " + name)
             return []Node{}
         }
         parser.Elements = parser.Elements[:count - 1]
@@ -231,17 +231,17 @@ fn readMarkup(parser Parser, floor int) -> []Node {
         return []Node{literal(parser, start, parser.At)}
     }
     if !validNesting(parser.Elements, name) {
-        markupError(parser, start, "HTML element requires a different parent context")
+        markupError(mut parser, start, "HTML element requires a different parent context")
         return []Node{}
     }
     if !voidElement(name) {
         if len(parser.Elements) == 32 {
-            fail(parser, "limit", start, parser.At, "HTML depth")
+            fail(mut parser, "limit", start, parser.At, "HTML depth")
             return []Node{}
         }
         parser.Elements = append(parser.Elements, name)
     }
-    return readAttributes(parser, name, start)
+    return readAttributes(mut parser, name, start)
 }
 
 fn lower(value text) -> text {
