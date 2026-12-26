@@ -12,7 +12,7 @@ fn stage() {
 }
 
 fn build() {
-    let result test.CommandResult = test.RunAxiom([]text{"build", "-o", "views.axb", "views"})
+    let result test.CommandResult = test.RunEv([]text{"build", "-o", "views.evb", "views"})
     require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0, result.Stderr)
 }
 
@@ -25,11 +25,11 @@ fn template(name text, source text) {
 }
 
 fn check(name text) -> test.CommandResult {
-    return test.RunAxiom([]text{"run", "views.axb", "--", "check", sample("templates"), name})
+    return test.RunEv([]text{"run", "views.evb", "--", "check", sample("templates"), name})
 }
 
 fn preview(name text, data text) -> test.CommandResult {
-    return test.RunAxiom([]text{"run", "views.axb", "--", "preview", sample("templates"), name, sample(data)})
+    return test.RunEv([]text{"run", "views.evb", "--", "preview", sample("templates"), name, sample(data)})
 }
 
 fn success(result test.CommandResult, expected text) {
@@ -113,8 +113,8 @@ fn TestP002InstalledCheckAndPreview() {
 
 fn TestP002PreparedGraphAndSharedLimits() {
     stage()
-    require(raw.Remove("views/src/main.ax"), "remove command entry from scratch package")
-    require(test.StageFixture("html-views/tests/fixtures/limits.ax", "views/src/main.ax"), "stage limit probe")
+    require(raw.Remove("views/src/main.ev"), "remove command entry from scratch package")
+    require(test.StageFixture("html-views/tests/fixtures/limits.ev", "views/src/main.ev"), "stage limit probe")
     build()
-    success(test.RunAxiom([]text{"run", "views.axb"}), "limits and prepared bytes verified\n")
+    success(test.RunEv([]text{"run", "views.evb"}), "limits and prepared bytes verified\n")
 }
