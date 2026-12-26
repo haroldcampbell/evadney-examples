@@ -4,7 +4,7 @@ Larger programs written in [Evadney](https://github.com/haroldcampbell/evadney-l
 from the toolchain. Each project is a complete Evadney package that you can
 build, run and test with an installed Evadney release.
 
-Evadney was called Axiom until M76; this repository was `axiom-examples`.
+Evadney was called Axiom until `m76-d627bc6`; this repository was `axiom-examples`.
 
 Small, single-purpose examples of one language feature stay in the
 toolchain repository under
