@@ -4,16 +4,16 @@ use std.text
 type RenderError struct {
     Kind text
     File text
-    Start int
-    End int
+    Start i64
+    End i64
     Trace []text
     Detail text
 }
 
 type Node struct {
     Kind text
-    Start int
-    End int
+    Start i64
+    End i64
     Value text
     Name text
     Quote byte
@@ -29,12 +29,12 @@ type Template struct {
 type Parser struct {
     File text
     Source text
-    At int
+    At i64
     Elements []text
     Error RenderError
 }
 
-fn failure(kind text, file text, start int, end int, detail text) -> RenderError {
+fn failure(kind text, file text, start i64, end i64, detail text) -> RenderError {
     return RenderError{Kind: kind, File: file, Start: start, End: end, Detail: detail, Trace: []text{}}
 }
 
@@ -48,13 +48,13 @@ fn parseTemplate(id text, source text) -> (Template, RenderError) {
     return Template{ID: id, Nodes: nodes}, parser.Error
 }
 
-fn fail(parser mut Parser, kind text, start int, end int, detail text) {
+fn fail(parser mut Parser, kind text, start i64, end i64, detail text) {
     if parser.Error.Kind == "" {
         parser.Error = failure(kind, parser.File, start, end, detail)
     }
 }
 
-fn starts(source text, at int, word text) -> bool {
+fn starts(source text, at i64, word text) -> bool {
     return at + len(word) <= len(source) && source[at:at + len(word)] == word
 }
 
@@ -62,15 +62,15 @@ fn space(value byte) -> bool {
     return value == ' ' || value == '\t' || value == '\r' || value == '\n' || value == 12
 }
 
-fn skipSpace(source text, start int) -> int {
-    var at int = start
+fn skipSpace(source text, start i64) -> i64 {
+    var at i64 = start
     for at < len(source) && space(source[at]) { at++ }
     return at
 }
 
 fn trim(source text) -> text {
-    let start int = skipSpace(source, 0)
-    var end int = len(source)
+    let start i64 = skipSpace(source, 0)
+    var end i64 = len(source)
     for end > start && space(source[end - 1]) { end-- }
     return source[start:end]
 }
@@ -85,7 +85,7 @@ fn digit(value byte) -> bool {
 
 fn identifier(name text) -> bool {
     if name == "" || !(letter(name[0]) || name[0] == '_') { return false }
-    for i := 1; i < len(name); i++ {
+    for var i = 1; i < len(name); i++ {
         if !(letter(name[i]) || digit(name[i]) || name[i] == '_') { return false }
     }
     return true
@@ -93,8 +93,8 @@ fn identifier(name text) -> bool {
 
 fn splitFields(value text) -> []text {
     var parts []text = []text{}
-    var start int = 0
-    for i := 0; i < len(value); i++ {
+    var start i64 = 0
+    for var i = 0; i < len(value); i++ {
         if value[i] == '.' {
             parts = append(parts, value[start:i])
             start = i + 1
@@ -105,21 +105,21 @@ fn splitFields(value text) -> []text {
 
 fn validField(value text) -> bool {
     let parts []text = splitFields(value)
-    for i := 0; i < len(parts); i++ {
+    for var i = 0; i < len(parts); i++ {
         if !identifier(parts[i]) { return false }
     }
     return true
 }
 
-fn nextWord(value text, start int) -> (text, int) {
-    let first int = skipSpace(value, start)
-    var end int = first
+fn nextWord(value text, start i64) -> (text, i64) {
+    let first i64 = skipSpace(value, start)
+    var end i64 = first
     for end < len(value) && !space(value[end]) { end++ }
     return value[first:end], end
 }
 
-fn readToken(parser mut Parser, close text) -> (text, int) {
-    let start int = parser.At
+fn readToken(parser mut Parser, close text) -> (text, i64) {
+    let start i64 = parser.At
     let last, status = text.IndexFrom(parser.Source, close, start + 2)
     if status != text.IndexStatus.Found {
         fail(mut parser, "syntax", start, len(parser.Source), "unclosed template token")
@@ -130,13 +130,13 @@ fn readToken(parser mut Parser, close text) -> (text, int) {
 }
 
 fn readValue(parser mut Parser, quote byte) -> Node {
-    let start int = parser.At
+    let start i64 = parser.At
     let value, end = readToken(mut parser, "}}")
     if !validField(value) { fail(mut parser, "syntax", start, end, "expected a field path") }
     return Node{Kind: "value", Start: start, End: end, Value: value, Quote: quote}
 }
 
-fn readDirective(parser mut Parser, depth int, start int, end int, name text, args text) -> Node {
+fn readDirective(parser mut Parser, depth i64, start i64, end i64, name text, args text) -> Node {
     var node Node = Node{Kind: name, Start: start, End: end, Value: args, Name: "", Body: []Node{}, Other: []Node{}}
     if ((name == "include" || name == "slot") && !compositionAllowed(parser.Elements)) ||
         !valueAllowed(parser.Elements) {
@@ -190,19 +190,19 @@ fn readDirective(parser mut Parser, depth int, start int, end int, name text, ar
     return node
 }
 
-fn literal(parser Parser, start int, end int) -> Node {
+fn literal(parser Parser, start i64, end i64) -> Node {
     return Node{Kind: "literal", Start: start, End: end, Value: parser.Source[start:end]}
 }
 
-fn parseNodes(parser mut Parser, depth int, closing text, middle text) -> ([]Node, text) {
+fn parseNodes(parser mut Parser, depth i64, closing text, middle text) -> ([]Node, text) {
     var nodes []Node = []Node{}
-    let floor int = len(parser.Elements)
+    let floor i64 = len(parser.Elements)
     if depth > 32 {
         fail(mut parser, "limit", parser.At, parser.At, "directive depth")
         return nodes, ""
     }
     for parser.At < len(parser.Source) && parser.Error.Kind == "" {
-        let start int = parser.At
+        let start i64 = parser.At
         if starts(parser.Source, start, "{{") {
             if valueAllowed(parser.Elements) {
                 nodes = append(nodes, readValue(mut parser, 0))
@@ -222,7 +222,7 @@ fn parseNodes(parser mut Parser, depth int, closing text, middle text) -> ([]Nod
             nodes = append(nodes, readDirective(mut parser, depth, start, end, name, args))
         } else if parser.Source[start] == '<' {
             let markup []Node = readMarkup(mut parser, floor)
-            for i := 0; i < len(markup); i++ { nodes = append(nodes, markup[i]) }
+            for var i = 0; i < len(markup); i++ { nodes = append(nodes, markup[i]) }
         } else {
             parser.At++
             for parser.At < len(parser.Source) && parser.Source[parser.At] != '<' &&

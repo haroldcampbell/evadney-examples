@@ -92,7 +92,7 @@ fn TestP002InstalledCheckAndPreview() {
     let badContexts []text = []text{"<a href=\"{{ title }}\">x</a>", "<p onmouseover=\"{{ title }}\">x</p>",
         "<{{ title }}>", "<div {{ title }}>x</div>", "<!-- {{ title }} -->", "<script>{{ title }}</script>",
         "<style>{{ title }}</style>", "<textarea>{{ title }}</textarea>", "<p title={{ title }}>x</p>"}
-    for i := 0; i < len(badContexts); i++ {
+    for var i = 0; i < len(badContexts); i++ {
         template("bad-context", badContexts[i])
         let start, found = text.IndexFrom(badContexts[i], "{{", 0)
         require(found == text.IndexStatus.Found, "bad context fixture")
