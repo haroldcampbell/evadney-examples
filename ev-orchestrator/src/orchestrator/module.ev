@@ -1,0 +1,138 @@
+module orchestrator
+use model
+use progress
+use render
+use state
+use std.cli
+use std.fs
+use std.path
+use std.text
+
+type Options struct {
+	Root text
+	JSON bool
+}
+
+fn usage(message text) -> i32 {
+	if message != "" { cli.Err("ev-orchestrator: " + message + "\n")}
+	cli.Err("usage: ev-orchestrator status [--root DIR] [--json]\n")
+	return 2
+}
+
+fn options(args[] text) -> (Options, text) {
+	if len(args) == 0 || args[0] != "status" { return Options{}, "expected status command"}
+	var result Options = Options{ Root: "."}
+	var i i64 = 1
+	for i < len(args) {
+		if args[i] == "--json" {
+			result.JSON = true
+			i ++
+		} else if args[i] == "--root" {
+			if i + 1 == len(args) { return Options{}, "--root needs a directory"}
+			result.Root = args[i + 1]
+			i += 2
+		} else {
+			return Options{}, "unknown option " + args[i]
+		}
+	}
+	return result, ""
+}
+
+fn directProgress(pathname text) -> bool {
+	return !text.Contains(pathname, "/") && text.HasSuffix(pathname, "-progress.md") &&
+	len(pathname) > len("-progress.md")
+}
+
+// landedTasks names the files in directory. A missing directory means that
+// nothing has landed; any other failure is reported.
+fn landedTasks(directory text) -> (map[text] bool, bool) {
+	var result map[text] bool = make(map[text] bool)
+	let paths, listed = fs.ListTree(directory, 4096)
+	if listed == fs.Status.Missing{ return result, true}
+	if listed != fs.Status.Ok{ return result, false}
+	for var i = 0; i < len(paths); i ++ { result[path.Base(paths[i])] = true}
+	return result, true
+}
+
+fn readFailure(status fs.ReadStatus) -> text {
+	if status == fs.ReadStatus.InvalidLimit{ return "invalid read limit"}
+	if status == fs.ReadStatus.Missing{ return "missing file"}
+	if status == fs.ReadStatus.NotRegular{ return "not a regular file"}
+	if status == fs.ReadStatus.Denied{ return "permission denied"}
+	if status == fs.ReadStatus.InvalidUTF8{ return "invalid UTF-8"}
+	if status == fs.ReadStatus.SizeLimit{ return "file exceeds 262144 bytes"}
+	return "I/O failure"
+}
+
+fn load(agent text, mainPath text, worktreePath text) -> model.Item{
+	let override, overrideStatus = fs.ReadText(worktreePath, 262144)
+	if overrideStatus == fs.ReadStatus.Ok{ return progress.Parse(agent, override)}
+	if overrideStatus != fs.ReadStatus.Missing{
+		return model.Item{ Agent: agent,
+			Reason: "could not read " + worktreePath + ": " + readFailure(overrideStatus)}
+	}
+	let source, read = fs.ReadText(mainPath, 262144)
+	if read == fs.ReadStatus.Ok{ return progress.Parse(agent, source)}
+	return model.Item{ Agent: agent, Reason: "could not read " + mainPath + ": " + readFailure(read)}
+}
+
+fn taskLanded(item model.Item, landed map[text] bool) -> bool {
+	return text.Contains(item.TaskFile, "/landed-tasks/") || landed[path.Base(item.TaskFile)]
+}
+
+fn add(report mut model.Report, item model.Item, landed bool) {
+	let classification, reason = state.Classify(item, landed)
+	var prepared model.Item = item
+	if prepared.Reason == "" { prepared.Reason = reason}
+	if classification == model.State.NeedsYou{
+		report.NeedsYou = append(report.NeedsYou, prepared)
+	} else if classification == model.State.Working{
+		report.Working = append(report.Working, prepared)
+	} else if classification == model.State.ReadyToLand{
+		report.ReadyToLand = append(report.ReadyToLand, prepared)
+	} else {
+		report.Landed = append(report.Landed, prepared)
+		if prepared.OpenQuestion{ report.NeedsYou = append(report.NeedsYou, prepared)}
+	}
+}
+
+fn inspect(root text) -> (model.Report, text) {
+	let tasks text = path.Join(root, "evadney-proj/.agents/tasks")
+	let entries, listed = fs.ListTree(tasks, 4096)
+	if listed != fs.Status.Ok{ return model.EmptyReport(), "could not read " + tasks}
+	let landed, known = landedTasks(path.Join(tasks, "landed-tasks"))
+	if ! known { return model.EmptyReport(), "could not read " + path.Join(tasks, "landed-tasks")}
+	var report model.Report = model.EmptyReport()
+	for var i = 0; i < len(entries); i ++ {
+		let entry text = entries[i]
+		if ! directProgress(entry) { continue}
+		let agent text = entry[: len(entry) - len("-progress.md")]
+		let mainPath text = path.Join(tasks, entry)
+		let worktreePath text = path.Join(root,
+		"worktrees/" + agent + "/evadney-proj/.agents/tasks/" + entry)
+		let item model.Item = load(agent, mainPath, worktreePath)
+		add(mut report, item, taskLanded(item, landed))
+	}
+	return report, ""
+}
+
+fn Run(args[] text) -> i32 {
+	let selected, problem = options(args)
+	if problem != "" { return usage(problem)}
+	let report, failure = inspect(selected.Root)
+	if failure != "" {
+		cli.Err("ev-orchestrator: " + failure + "\n")
+		return 1
+	}
+	if selected.JSON{
+		let output, emitted = render.JSON(report)
+		if ! emitted {
+			cli.Err("ev-orchestrator: status output exceeded its limit\n")
+			return 1
+		}
+		cli.Out(output + "\n")
+	} else {
+		cli.Out(render.Text(report))
+	}
+	return 0
+}

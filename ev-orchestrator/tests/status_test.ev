@@ -1,0 +1,257 @@
+module p055Status
+use std.fs
+use std.json
+use std.test
+use std.text
+
+fn require(condition bool, message text) {
+	if ! condition { raw.TestFail(message)}
+}
+
+fn prepare(caseName text) {
+	require(test.StageFixture("ev-orchestrator", "tool"), "stage ev-orchestrator")
+	require(test.StageFixture("ev-orchestrator/tests/fixtures/" + caseName + "/root", "root"),
+	"stage " + caseName)
+	let built test.CommandResult = test.RunEv([] text { "build", "-o", "orchestrator.evb", "tool"})
+	require(built.Outcome == test.CommandOutcome.Exited && built.ExitStatus == 0,
+	built.Stdout + built.Stderr)
+}
+
+fn status(jsonOutput bool) -> test.CommandResult{
+	var args[] text = [] text { "run", "orchestrator.evb", "--", "status", "--root", "root"}
+	if jsonOutput { args = append(args, "--json")}
+	return test.RunEv(args)
+}
+
+fn success(result test.CommandResult) {
+	require(result.Outcome == test.CommandOutcome.Exited && result.ExitStatus == 0 && result.Stderr == "",
+	result.Stdout + result.Stderr)
+}
+
+fn parseOutput(result test.CommandResult) -> json.Value{
+	success(result)
+	let value, parsed = json.Parse(result.Stdout, json.DefaultLimits())
+	require(parsed == json.Status.Ok, "invalid JSON: " + result.Stdout)
+	return value
+}
+
+fn field(value json.Value, name text) -> json.Value{
+	let selected, found = json.Field(value, name)
+	require(found == json.Status.Ok, "missing JSON field " + name)
+	return selected
+}
+
+fn arrayLength(value json.Value, name text) -> i64 {
+	let selected json.Value = field(value, name)
+	require(selected.Kind == json.Kind.Array, name + " is not an array")
+	return len(selected.Values)
+}
+
+fn sameText(left[] text, right[] text) -> bool {
+	if len(left) != len(right) { return false}
+	for var i = 0; i < len(left); i ++ {
+		if left[i] != right[i]{ return false}
+	}
+	return true
+}
+
+fn sameBytes(left[] byte, right[] byte) -> bool {
+	if len(left) != len(right) { return false}
+	for var i = 0; i < len(left); i ++ {
+		if left[i] != right[i]{ return false}
+	}
+	return true
+}
+
+fn TestV1C01EachConditionGivesItsState() {
+	prepare("c01")
+	require(test.SetWorkspaceMode("root/evadney-proj/.agents/tasks/k-progress.md", 0),
+	"make unreadable progress fixture")
+	let report json.Value = parseOutput(status(true))
+	require(arrayLength(report, "needsYou") == 6, "wrong needs-you states")
+	require(arrayLength(report, "working") == 3, "wrong working states")
+	require(arrayLength(report, "readyToLand") == 1, "wrong ready state")
+	require(arrayLength(report, "landed") == 2, "wrong landed states")
+	let output test.CommandResult = status(false)
+	success(output)
+	require(text.Contains(output.Stdout, "Reason: could not read") &&
+	text.Contains(output.Stdout, "permission denied"), "unreadable reason not shown")
+	require(text.Contains(output.Stdout, "Reason: unknown status: paused unexpectedly"),
+	"unknown status reason not shown")
+	require(text.Contains(output.Stdout, "  1  a") && text.Contains(output.Stdout, "     a"),
+	"landed agent with question was not shown twice")
+}
+
+fn TestV1C02WorktreeProgressWins() {
+	prepare("c02")
+	let output test.CommandResult = status(false)
+	success(output)
+	require(text.Contains(output.Stdout, "READY TO LAND (1)"), output.Stdout)
+	require(text.Contains(output.Stdout, "Status: handed off from worktree"), output.Stdout)
+	require(text.Contains(output.Stdout, "Milestone: milestones/worktree.md"), output.Stdout)
+	require(!text.Contains(output.Stdout, "implementing main copy") &&
+	! text.Contains(output.Stdout, "milestones/main.md"), "main copy won")
+}
+
+fn TestV1C03TextSectionsCountsAndFields() {
+	prepare("c03")
+	let output test.CommandResult = status(false)
+	success(output)
+	let expected text = "NEEDS YOU (1)\n" +
+	"  1  need\n" +
+	"      Status: blocked exactly\n" +
+	"      Milestone: milestones/need.md\n" +
+	"      Question: approve exactly this\n" +
+	"      Updated: need-time\n\n" +
+	"WORKING (1)\n" +
+	"     work\n" +
+	"      Status: implementing exactly\n" +
+	"      Milestone: milestones/work.md\n" +
+	"      Question: nothing\n" +
+	"      Updated: work-time\n\n" +
+	"READY TO LAND (1)\n" +
+	"     ready\n" +
+	"      Status: handed off exactly\n" +
+	"      Milestone: milestones/ready.md\n" +
+	"      Question: nothing\n" +
+	"      Updated: ready-time\n\n" +
+	"LANDED (1)\n" +
+	"     land\n" +
+	"      Status: landed exactly\n" +
+	"      Milestone: milestones/land.md\n" +
+	"      Question: nothing\n" +
+	"      Updated: land-time\n\n" +
+	"Working reflects progress files, not whether agent processes are running.\n"
+	require(output.Stdout == expected, output.Stdout)
+}
+
+fn TestV1C03QuestionKeepsWrappedAndPlainText() {
+	prepare("c03")
+	let head text = "Status: implementing S01\nTask file: none\n\n## Waiting on the maintainer\n"
+	let tasks text = "root/evadney-proj/.agents/tasks/"
+	require(raw.AtomicWrite(tasks + "need-progress.md",
+	[] byte(head + "- approve the first\n  and second part\n- nothing\n\n## Log\n- old\n")), "write wrapped")
+	require(raw.AtomicWrite(tasks + "work-progress.md", [] byte(head + "Which name?\n")), "write plain")
+	let output test.CommandResult = status(false)
+	success(output)
+	require(text.Contains(output.Stdout, "NEEDS YOU (2)") &&
+	text.Contains(output.Stdout, "Question: approve the first and second part | nothing\n") &&
+	text.Contains(output.Stdout, "Question: Which name?\n"), output.Stdout)
+}
+
+fn TestV1C05UnreadableLandedFolderIsAnError() {
+	prepare("c02")
+	require(raw.AtomicWrite("root/evadney-proj/.agents/tasks/landed-tasks", [] byte("a file")),
+	"put a file where the folder belongs")
+	let output test.CommandResult = status(false)
+	require(output.ExitStatus == 1 && output.Stdout == "" &&
+	text.Contains(output.Stderr, "tasks/landed-tasks"), output.Stdout + output.Stderr)
+}
+
+fn TestV1C04JSONHasSameEscapedItems() {
+	prepare("c04")
+	let source text = "# Agent a progress\n" +
+	"Status: blocked \"quoted\" \\ path\n" +
+	"Task file: .agents/tasks/a.md\n" +
+	"Milestone: mile\tstone\n" +
+	"Updated: update\rvalue\n" +
+	"## Waiting on the maintainer\n" +
+	"- ask \x1b now\n"
+	require(raw.AtomicWrite("root/evadney-proj/.agents/tasks/a-progress.md", [] byte(source)),
+	"write JSON escaping fixture")
+	let output test.CommandResult = status(true)
+	let report json.Value = parseOutput(output)
+	let needs json.Value = field(report, "needsYou")
+	require(len(needs.Values) == 1, output.Stdout)
+	let item json.Value = needs.Values[0]
+	require(field(report, "schema").Scalar == "1", "wrong schema")
+	require(field(item, "status").Scalar == "blocked \"quoted\" \\ path", "status changed")
+	require(field(item, "milestone").Scalar == "mile\tstone", "milestone changed")
+	require(field(item, "question").Scalar == "ask \x1b now", "question changed")
+	require(field(item, "updated").Scalar == "update\rvalue", "updated value changed")
+	require(text.Contains(output.Stdout, "\\u0009") && text.Contains(output.Stdout, "\\u001b") &&
+	text.Contains(output.Stdout, "\\u000d"), "JSON controls were not escaped")
+}
+
+fn TestV1C05MissingRootAndUnknownOptionExitCorrectly() {
+	prepare("c05")
+	let missing test.CommandResult = status(false)
+	require(missing.Outcome == test.CommandOutcome.Exited && missing.ExitStatus == 1 &&
+	missing.Stdout == "" &&
+	text.Contains(missing.Stderr, "root/evadney-proj/.agents/tasks"),
+	missing.Stdout + missing.Stderr)
+	let unknown test.CommandResult = test.RunEv([] text { "run", "orchestrator.evb", "--", "status", "--wat"})
+	require(unknown.Outcome == test.CommandOutcome.Exited && unknown.ExitStatus == 2 &&
+	unknown.Stdout == "" && text.Contains(unknown.Stderr, "unknown option --wat"),
+	unknown.Stdout + unknown.Stderr)
+}
+
+fn TestV1C06MalformedAndEmptyFilesDoNotHideOthers() {
+	prepare("c06")
+	require(raw.AtomicWrite("root/evadney-proj/.agents/tasks/empty-progress.md", [] byte {}),
+	"make empty progress file")
+	let output test.CommandResult = status(false)
+	success(output)
+	require(text.Contains(output.Stdout, "NEEDS YOU (2)"), output.Stdout)
+	require(text.Contains(output.Stdout, "Reason: malformed progress file: missing Status:"),
+	output.Stdout)
+	require(text.Contains(output.Stdout, "WORKING (1)") &&
+	text.Contains(output.Stdout, "     good"), "valid agent was hidden")
+}
+
+fn TestV1C07StatusDoesNotChangeFiles() {
+	prepare("c07")
+	let before, listed = fs.ListTree("root", 100)
+	let progressBefore, progressRead = fs.ReadBytes(
+	"root/evadney-proj/.agents/tasks/a-progress.md", 4096)
+	let sentinelBefore, sentinelRead = fs.ReadBytes("root/sentinel/data.txt", 4096)
+	let infoBefore, metadataRead = fs.Metadata("root/sentinel/data.txt")
+	require(listed == fs.Status.Ok && progressRead == fs.ReadStatus.Ok &&
+	sentinelRead == fs.ReadStatus.Ok && metadataRead == fs.Status.Ok, "read before status")
+	success(status(false))
+	success(status(true))
+	let after, relisted = fs.ListTree("root", 100)
+	let progressAfter, progressReread = fs.ReadBytes(
+	"root/evadney-proj/.agents/tasks/a-progress.md", 4096)
+	let sentinelAfter, sentinelReread = fs.ReadBytes("root/sentinel/data.txt", 4096)
+	let infoAfter, metadataReread = fs.Metadata("root/sentinel/data.txt")
+	require(relisted == fs.Status.Ok && progressReread == fs.ReadStatus.Ok &&
+	sentinelReread == fs.ReadStatus.Ok && metadataReread == fs.Status.Ok, "read after status")
+	require(sameText(before, after) && sameBytes(progressBefore, progressAfter) &&
+	sameBytes(sentinelBefore, sentinelAfter) &&
+	infoBefore.Mode == infoAfter.Mode && infoBefore.Size == infoAfter.Size,
+	"status changed the root")
+}
+
+fn safeOutput(value text) -> bool {
+	for var i = 0; i < len(value); i ++ {
+		if(value[i] < 32 && value[i] != '\n') || value[i] == 127 { return false}
+		if value[i] == 194 && i + 1 < len(value) && value[i + 1] >= 128 && value[i + 1] <= 159 {
+			return false
+		}
+	}
+	return true
+}
+
+fn TestV1C08FileControlsNeverReachTerminal() {
+	prepare("c08")
+	let source text = "# Agent a progress\n" +
+	"Status: blocked\x1bred\n" +
+	"Task file: .agents/tasks/a.md\n" +
+	"Milestone: m\t\x7f\n" +
+	"Updated: u\x01\n" +
+	"## Waiting on the maintainer\n" +
+	"- q\ranswer\xc2\x85\n"
+	require(raw.AtomicWrite("root/evadney-proj/.agents/tasks/a-progress.md", [] byte(source)),
+	"write terminal control fixture")
+	let human test.CommandResult = status(false)
+	let encoded test.CommandResult = status(true)
+	success(human)
+	success(encoded)
+	require(safeOutput(human.Stdout) && safeOutput(human.Stderr), "control reached text terminal")
+	require(safeOutput(encoded.Stdout) && safeOutput(encoded.Stderr), "control reached JSON terminal")
+	require(text.Contains(human.Stdout, "\\x1b") && text.Contains(human.Stdout, "\\x09") &&
+	text.Contains(human.Stdout, "\\x7f") && text.Contains(human.Stdout, "\\x01") &&
+	text.Contains(human.Stdout, "\\u0085") && text.Contains(encoded.Stdout, "\\u0085"),
+	"text controls were not visibly escaped")
+}

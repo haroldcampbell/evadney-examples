@@ -1,0 +1,30 @@
+module model
+
+type State enum {
+	NeedsYou
+	Working
+	ReadyToLand
+	Landed
+}
+
+type Item struct {
+	Agent text
+	Status text
+	TaskFile text
+	Milestone text
+	Question text
+	Updated text
+	Reason text
+	OpenQuestion bool
+}
+
+type Report struct {
+	NeedsYou[] Item
+	Working[] Item
+	ReadyToLand[] Item
+	Landed[] Item
+}
+
+fn EmptyReport() -> Report{
+	return Report{ NeedsYou: [] Item{}, Working: [] Item{}, ReadyToLand: [] Item{}, Landed: [] Item{}}
+}

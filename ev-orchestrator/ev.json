@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "package": "ev.local/ev_orchestrator",
+  "release": "1.0.0",
+  "source": "src",
+  "dependencies": {},
+  "apiViews": {}
+}

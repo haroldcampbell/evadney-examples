@@ -1,0 +1,66 @@
+module progress
+use model
+use std.text
+
+fn value(line text, prefix text) -> text {
+	if ! text.HasPrefix(line, prefix) { return ""}
+	return text.Trim(line[len(prefix):])
+}
+
+fn isNothing(item text) -> bool {
+	let lower, lowered = text.LowerASCII(item)
+	return lowered && lower == "nothing"
+}
+
+// question joins the items under the heading. A line without a dash
+// continues the item before it, or starts one, so no wording is lost.
+fn question(lines[] text) -> (text, bool) {
+	var waiting bool = false
+	var items[] text = [] text {}
+	for var i = 0; i < len(lines); i ++ {
+		let line text = text.Trim(lines[i])
+		if line == "## Waiting on the maintainer" {
+			waiting = true
+			continue
+		}
+		if ! waiting || line == "" { continue}
+		if text.HasPrefix(line, "## ") { break}
+		if text.HasPrefix(line, "- ") {
+			items = append(items, text.Trim(line[1:]))
+		} else if len(items) == 0 {
+			items = append(items, line)
+		} else {
+			items[len(items) - 1] = items[len(items) - 1] + " " + line
+		}
+	}
+	var answer text = ""
+	var open bool = false
+	for var i = 0; i < len(items); i ++ {
+		if i > 0 { answer += " | "}
+		answer += items[i]
+		if ! isNothing(items[i]) { open = true}
+	}
+	return answer, open
+}
+
+fn Parse(agent text, source text) -> model.Item{
+	let lines, split = text.Split(source, "\n", 4096)
+	if split != text.EditStatus.Ok{
+		return model.Item{ Agent: agent, Reason: "malformed progress file: too many lines"}
+	}
+	var item model.Item = model.Item{ Agent: agent}
+	for var i = 0; i < len(lines); i ++ {
+		let line text = lines[i]
+		if item.Status == "" && text.HasPrefix(line, "Status:") { item.Status = value(line, "Status:")}
+		if item.TaskFile == "" && text.HasPrefix(line, "Task file:") {
+			item.TaskFile = value(line, "Task file:")
+		}
+		if item.Milestone == "" && text.HasPrefix(line, "Milestone:") {
+			item.Milestone = value(line, "Milestone:")
+		}
+		if item.Updated == "" && text.HasPrefix(line, "Updated:") { item.Updated = value(line, "Updated:")}
+	}
+	item.Question, item.OpenQuestion = question(lines)
+	if item.Status == "" { item.Reason = "malformed progress file: missing Status:"}
+	return item
+}

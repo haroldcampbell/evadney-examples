@@ -1,0 +1,9 @@
+module main
+use orchestrator
+use std.cli
+
+fn main() -> i32 {
+	let status i32 = orchestrator.Run(cli.Args())
+	cli.Exit(status)
+	return status
+}

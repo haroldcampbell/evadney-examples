@@ -1,0 +1,24 @@
+module state
+use model
+use std.text
+
+fn lower(value text) -> text {
+	let result, ok = text.LowerASCII(text.Trim(value))
+	if ! ok { return value}
+	return result
+}
+
+fn Classify(item model.Item, taskLanded bool) -> (model.State, text) {
+	let status text = lower(item.Status)
+	if taskLanded || text.HasPrefix(status, "landed") { return model.State.Landed, ""}
+	if text.Contains(status, "awaiting approval") || text.HasPrefix(status, "blocked") {
+		return model.State.NeedsYou, ""
+	}
+	if text.HasPrefix(status, "handed off") { return model.State.ReadyToLand, ""}
+	if item.OpenQuestion{ return model.State.NeedsYou, ""}
+	if text.HasPrefix(status, "starting") || text.HasPrefix(status, "spec") ||
+	text.HasPrefix(status, "implementing") {
+		return model.State.Working, ""
+	}
+	return model.State.NeedsYou, "unknown status: " + item.Status
+}

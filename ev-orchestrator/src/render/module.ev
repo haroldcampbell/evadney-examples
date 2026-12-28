@@ -1,0 +1,114 @@
+module render
+use model
+use std.json
+use std.text
+
+fn hex(value byte) -> byte {
+	let digits text = "0123456789abcdef"
+	return digits[value]
+}
+
+fn Terminal(value text) -> text {
+	var result text = ""
+	var first i64 = 0
+	var i i64 = 0
+	for i < len(value) {
+		let next byte = value[i]
+		if next < 32 || next == 127 {
+			result += value[first: i] + "\\x" + text([] byte { hex(next / 16), hex(next % 16)})
+			first = i + 1
+			i ++
+		} else if next == 194 && i + 1 < len(value) && value[i + 1] >= 128 && value[i + 1] <= 159 {
+			let code byte = value[i + 1]
+			result += value[first: i] + "\\u00" + text([] byte { hex(code / 16), hex(code % 16)})
+			i += 2
+			first = i
+		} else {
+			i ++
+		}
+	}
+	return result + value[first:]
+}
+
+fn safeJSON(value text) -> text {
+	var result text = ""
+	var first i64 = 0
+	var i i64 = 0
+	for i < len(value) {
+		if value[i] == 127 {
+			result += value[first: i] + "\\u007f"
+			i ++
+			first = i
+		} else if value[i] == 194 && i + 1 < len(value) && value[i + 1] >= 128 && value[i + 1] <= 159 {
+			let code byte = value[i + 1]
+			result += value[first: i] + "\\u00" + text([] byte { hex(code / 16), hex(code % 16)})
+			i += 2
+			first = i
+		} else {
+			i ++
+		}
+	}
+	return result + value[first:]
+}
+
+fn itemText(agent text, status text, milestone text, question text, updated text, reason text,
+number i64) -> text {
+	var prefix text = "     "
+	if number > 0 { prefix = "  " + text.FormatI64(number) + "  "}
+	var result text = prefix + Terminal(agent) + "\n"
+	result += "      Status: " + Terminal(status) + "\n"
+	result += "      Milestone: " + Terminal(milestone) + "\n"
+	result += "      Question: " + Terminal(question) + "\n"
+	result += "      Updated: " + Terminal(updated) + "\n"
+	if reason != "" { result += "      Reason: " + Terminal(reason) + "\n"}
+	return result
+}
+
+fn section(name text, items[] model.Item, numbered bool) -> text {
+	var result text = name + " (" + text.FormatI64(len(items)) + ")\n"
+	for var i = 0; i < len(items); i ++ {
+		var number i64 = 0
+		if numbered { number = i + 1}
+		result += itemText(items[i].Agent, items[i].Status, items[i].Milestone,
+		items[i].Question, items[i].Updated, items[i].Reason, number)
+	}
+	return result
+}
+
+fn Text(report model.Report) -> text {
+	var result text = section("NEEDS YOU", report.NeedsYou, true) + "\n"
+	result += section("WORKING", report.Working, false) + "\n"
+	result += section("READY TO LAND", report.ReadyToLand, false) + "\n"
+	result += section("LANDED", report.Landed, false) + "\n"
+	result += "Working reflects progress files, not whether agent processes are running.\n"
+	return result
+}
+
+fn jsonString(value text) -> json.Value{
+	return json.Value{ Kind: json.Kind.String, Scalar: value}
+}
+
+fn itemJSON(agent text, status text, milestone text, question text, updated text, reason text) -> json.Value{
+	return json.Value{ Kind: json.Kind.Object,
+		Names: [] text { "agent", "status", "milestone", "question", "updated", "reason"},
+		Values: [] json.Value{ jsonString(agent), jsonString(status), jsonString(milestone),
+			jsonString(question), jsonString(updated), jsonString(reason)}}
+}
+
+fn itemsJSON(items[] model.Item) -> json.Value{
+	var values[] json.Value = [] json.Value{}
+	for var i = 0; i < len(items); i ++ {
+		values = append(values, itemJSON(items[i].Agent, items[i].Status, items[i].Milestone,
+		items[i].Question, items[i].Updated, items[i].Reason))
+	}
+	return json.Value{ Kind: json.Kind.Array, Values: values}
+}
+
+fn JSON(report model.Report) -> (text, bool) {
+	let root json.Value = json.Value{ Kind: json.Kind.Object,
+		Names: [] text { "schema", "needsYou", "working", "readyToLand", "landed"},
+		Values: [] json.Value{ json.Value{ Kind: json.Kind.Number, Scalar: "1"}, itemsJSON(report.NeedsYou),
+			itemsJSON(report.Working), itemsJSON(report.ReadyToLand), itemsJSON(report.Landed)}}
+	let output, status = json.Emit(root, json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 16})
+	return safeJSON(output), status == json.Status.Ok
+}
