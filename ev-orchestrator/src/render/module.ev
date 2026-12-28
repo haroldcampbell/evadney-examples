@@ -51,16 +51,15 @@ fn safeJSON(value text) -> text {
 	return result + value[first:]
 }
 
-fn itemText(agent text, status text, milestone text, question text, updated text, reason text,
-number i64) -> text {
+fn itemText(item model.Item, number i64) -> text {
 	var prefix text = "     "
 	if number > 0 { prefix = "  " + text.FormatI64(number) + "  "}
-	var result text = prefix + Terminal(agent) + "\n"
-	result += "      Status: " + Terminal(status) + "\n"
-	result += "      Milestone: " + Terminal(milestone) + "\n"
-	result += "      Question: " + Terminal(question) + "\n"
-	result += "      Updated: " + Terminal(updated) + "\n"
-	if reason != "" { result += "      Reason: " + Terminal(reason) + "\n"}
+	var result text = prefix + Terminal(item.Agent) + "\n"
+	result += "      Status: " + Terminal(item.Status) + "\n"
+	result += "      Milestone: " + Terminal(item.Milestone) + "\n"
+	result += "      Question: " + Terminal(item.Question) + "\n"
+	result += "      Updated: " + Terminal(item.Updated) + "\n"
+	if item.Reason != "" { result += "      Reason: " + Terminal(item.Reason) + "\n"}
 	return result
 }
 
@@ -69,8 +68,7 @@ fn section(name text, items[] model.Item, numbered bool) -> text {
 	for var i = 0; i < len(items); i ++ {
 		var number i64 = 0
 		if numbered { number = i + 1}
-		result += itemText(items[i].Agent, items[i].Status, items[i].Milestone,
-		items[i].Question, items[i].Updated, items[i].Reason, number)
+		result += itemText(items[i], number)
 	}
 	return result
 }
@@ -88,18 +86,17 @@ fn jsonString(value text) -> json.Value{
 	return json.Value{ Kind: json.Kind.String, Scalar: value}
 }
 
-fn itemJSON(agent text, status text, milestone text, question text, updated text, reason text) -> json.Value{
+fn itemJSON(item model.Item) -> json.Value{
 	return json.Value{ Kind: json.Kind.Object,
 		Names: [] text { "agent", "status", "milestone", "question", "updated", "reason"},
-		Values: [] json.Value{ jsonString(agent), jsonString(status), jsonString(milestone),
-			jsonString(question), jsonString(updated), jsonString(reason)}}
+		Values: [] json.Value{ jsonString(item.Agent), jsonString(item.Status), jsonString(item.Milestone),
+			jsonString(item.Question), jsonString(item.Updated), jsonString(item.Reason)}}
 }
 
 fn itemsJSON(items[] model.Item) -> json.Value{
 	var values[] json.Value = [] json.Value{}
 	for var i = 0; i < len(items); i ++ {
-		values = append(values, itemJSON(items[i].Agent, items[i].Status, items[i].Milestone,
-		items[i].Question, items[i].Updated, items[i].Reason))
+		values = append(values, itemJSON(items[i]))
 	}
 	return json.Value{ Kind: json.Kind.Array, Values: values}
 }
