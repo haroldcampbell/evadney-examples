@@ -12,7 +12,7 @@ function page(serverUrl, nonce) {
 <html><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; frame-src ${origin}; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<style nonce="${nonce}">html,body,iframe{width:100%;height:100%;margin:0;border:0;background:transparent}</style>
+<style nonce="${nonce}">html,body,iframe{display:block;box-sizing:border-box;width:100%;height:100%;margin:0;padding:0!important;border:0;background:transparent}</style>
 </head><body><iframe title="Ev Orchestrator"></iframe>
 <script nonce="${nonce}">'use strict';
 const vscode = acquireVsCodeApi();
