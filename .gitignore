@@ -1,3 +1,4 @@
 *.evb
 .ev-cache/
 .DS_Store
+*.vsix
