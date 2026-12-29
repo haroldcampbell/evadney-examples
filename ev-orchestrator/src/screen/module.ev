@@ -1,0 +1,337 @@
+module screen
+use model
+use render
+use std.authority
+use std.cli
+use std.http
+use std.json
+use std.text
+use std.trace
+
+fn commonHeaders() -> [] http.Header{
+	return[] http.Header{
+		http.Header{ Name: "Cache-Control", Value: "no-store"},
+		http.Header{ Name: "Content-Security-Policy", Value: "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'self' vscode-webview: vscode-file:"},
+		http.Header{ Name: "X-Content-Type-Options", Value: "nosniff"},
+		http.Header{ Name: "Referrer-Policy", Value: "no-referrer"},
+	}
+}
+
+fn page(request http.Request) -> http.Response{
+	return http.Response{ Status: 200, ContentType: "text/html; charset=utf-8",
+		Headers: commonHeaders(), Body: [] byte(Page())}
+}
+
+fn script(request http.Request) -> http.Response{
+	return http.Response{ Status: 200, ContentType: "text/javascript; charset=utf-8",
+		Headers: commonHeaders(), Body: [] byte(Script())}
+}
+
+fn styles(request http.Request) -> http.Response{
+	return http.Response{ Status: 200, ContentType: "text/css; charset=utf-8",
+		Headers: commonHeaders(), Body: [] byte(Styles())}
+}
+
+fn errorJSON(message text) -> text {
+	let value json.Value = json.Value{ Kind: json.Kind.Object, Names: [] text { "error"},
+		Values: [] json.Value{ json.Value{ Kind: json.Kind.String, Scalar: message}}}
+	let output, emitted = json.Emit(value, json.DefaultLimits())
+	if emitted != json.Status.Ok{ return `{"error":"status output failed"}`}
+	return output
+}
+
+fn statusHandler(root text, inspect fn(text) -> (model.Report, text)) -> fn(http.Request) -> http.Response{
+	return fn(request http.Request) -> http.Response{
+		let report, failure = inspect(root)
+		if failure != "" {
+			return http.Response{ Status: 503, ContentType: "application/json", Headers: commonHeaders(),
+				Body: [] byte(errorJSON(failure))}
+		}
+		let output, emitted = render.JSON(report)
+		if ! emitted {
+			return http.Response{ Status: 503, ContentType: "application/json", Headers: commonHeaders(),
+				Body: [] byte(`{"error":"status output exceeded its limit"}`)}
+		}
+		return http.Response{ Status: 200, ContentType: "application/json", Headers: commonHeaders(),
+			Body: [] byte(output)}
+	}
+}
+
+fn snapshot(root text, inspect fn(text) -> (model.Report, text)) -> (text, text) {
+	let report, failure = inspect(root)
+	if failure != "" { return "problem", errorJSON(failure)}
+	let output, emitted = render.JSON(report)
+	if ! emitted { return "problem", `{"error":"status output exceeded its limit"}`}
+	return "status", output
+}
+
+fn event(kind text, data text) -> text {
+	return "event: " + kind + "\n" + "data: " + data + "\n\n"
+}
+
+fn streamNext(root text, inspect fn(text) -> (model.Report, text)) -> fn(text) -> http.Part{
+	return fn(state text) -> http.Part{
+		let divider i64 = text.Index(state, "\n")
+		var count i64 =-1
+		var previous text = ""
+		if divider >= 0 {
+			let parsed, valid = text.ParseI64(state[: divider])
+			if valid == text.ParseI64Status.Ok{ count = parsed}
+			previous = state[divider + 1:]
+		}
+		let kind, data = snapshot(root, inspect)
+		let current text = kind + "\n" + data
+		count ++
+		var body text = ""
+		if current != previous {
+			body = event(kind, data)
+		}
+		if count >= 15 {
+			body += ": keepalive\n\n"
+			count = 0
+		}
+		return http.Part{ Body: [] byte(body), State: text.FormatI64(count) + "\n" + current,
+			WaitMS: 1000}
+	}
+}
+
+fn eventsHandler(root text, inspect fn(text) -> (model.Report, text)) -> fn(http.Request) -> http.Response{
+	return fn(request http.Request) -> http.Response{
+		return http.Response{ Status: 200, ContentType: "text/event-stream", Headers: commonHeaders(),
+			Next: streamNext(root, inspect)}
+	}
+}
+
+fn secure(next fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Response{
+	// std.http answers malformed requests itself, without these headers (Idea 04).
+	return fn(request http.Request) -> http.Response{
+		var response http.Response = next(request)
+		response.Headers = commonHeaders()
+		return response
+	}
+}
+
+fn checkHost(next fn(http.Request) -> http.Response, port text) -> fn(http.Request) -> http.Response{
+	return fn(request http.Request) -> http.Response{
+		let host, found = http.HeaderValue(request, "Host")
+		if ! found || (host != "127.0.0.1:" + port && host != "localhost:" + port) {
+			return http.Response{ Status: 403, ContentType: "text/plain; charset=utf-8",
+				Headers: commonHeaders(), Body: [] byte("Host is not allowed\n")}
+		}
+		if request.Method != "GET" {
+			return http.Response{ Status: 405, ContentType: "text/plain",
+				Headers: [] http.Header{ commonHeaders()..., http.Header{ Name: "Allow", Value: "GET"}},
+				Body: [] byte("Method is not allowed\n")}
+		}
+		return next(request)
+	}
+}
+
+fn Serve(root text, port i64, inspect fn(text) -> (model.Report, text)) -> i32 {
+	let network, allowed = authority.Request(trace.SystemScope.Network)
+	if ! allowed {
+		cli.Err("ev-orchestrator: network authority was not granted\n")
+		return 1
+	}
+	let routes, valid = http.Routes(
+	http.Route{ Method: "GET", Pattern: "/", Handle: page},
+	http.Route{ Method: "GET", Pattern: "/app.js", Handle: script},
+	http.Route{ Method: "GET", Pattern: "/app.css", Handle: styles},
+	http.Route{ Method: "GET", Pattern: "/api/status", Handle: statusHandler(root, inspect)},
+	http.Route{ Method: "GET", Pattern: "/events", Handle: eventsHandler(root, inspect)})
+	if ! valid {
+		cli.Err("ev-orchestrator: route configuration is invalid\n")
+		return 1
+	}
+	let portText text = text.FormatI64(port)
+	// std.http can't say when it is listening (Idea 04), so clients must poll.
+	cli.Out("Serving http://127.0.0.1:" + portText + "/\n")
+	let served = http.Serve(network, http.Config{ Address: "127.0.0.1:" + portText,
+		MaxRequestBytes: 1048576, MaxResponseBytes: 1048576, MaxConcurrent: 64,
+		ReadTimeoutMS: 5000, WriteTimeoutMS: 30000, HandlerTimeoutMS: 5000,
+		ShutdownTimeoutMS: 2000}, checkHost(secure(routes), portText))
+	if served != http.Status.OK{
+		cli.Err("ev-orchestrator: server did not start or stopped with an error\n")
+		return 1
+	}
+	return 0
+}
+
+fn Page() -> text {
+	return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ev-orchestrator</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><div><h1>Ev Orchestrator</h1><p id="connection">Connecting...</p></div><p class="working-note">Working reflects progress files, not running processes.</p></header>
+<p id="live-count" class="sr-only" aria-live="polite"></p>
+<main id="sections" aria-busy="true"></main>
+</body>
+</html>
+`
+}
+
+fn Script() -> text {
+	return `'use strict';
+const sections = document.getElementById('sections');
+const connection = document.getElementById('connection');
+const liveCount = document.getElementById('live-count');
+let lastCorrect = null;
+let lastCount = null;
+
+function node(tag, className, value) {
+  const result = document.createElement(tag);
+  if (className) result.className = className;
+  if (value !== undefined) result.textContent = value;
+  return result;
+}
+
+function detail(label, value) {
+  const row = node('div', 'detail');
+  row.append(node('span', 'label', label), node('span', 'value', value || 'Not recorded'));
+  return row;
+}
+
+function milestone(value, agent) {
+  if (window.parent === window || !value) return detail('Milestone', value);
+  const row = node('div', 'detail');
+  row.append(node('span', 'label', 'Milestone'));
+  const button = node('button', 'path', value);
+  button.type = 'button';
+  button.dataset.key = agent + ' ' + value;
+  button.addEventListener('click', () => window.parent.postMessage({ type: 'open', path: value, agent }, '*'));
+  row.append(button);
+  return row;
+}
+
+function itemCard(item, important) {
+  const article = node('article', important ? 'item important' : 'item');
+  const heading = node('h3', '', item.agent || 'Unknown agent');
+  article.append(heading);
+  const asks = item.question && item.question !== 'nothing';
+  if (asks) article.append(node('p', 'question', item.question));
+  if (item.reason) article.append(detail('Reason', item.reason));
+  article.append(detail('Status', item.status), milestone(item.milestone, item.agent));
+  article.append(detail('Updated', item.updated));
+  return article;
+}
+
+function group(title, items, important, collapsed) {
+  const wrapper = collapsed ? node('details', 'group landed') : node('section', 'group');
+  const heading = node(collapsed ? 'summary' : 'h2', important ? 'needs' : '');
+  heading.append(node('span', '', title), node('span', 'count', String(items.length)));
+  wrapper.append(heading);
+  const list = node('div', 'items');
+  if (important && items.length === 0) list.append(node('p', 'empty', 'Nothing needs you.'));
+  items.forEach(item => list.append(itemCard(item, important)));
+  wrapper.append(list);
+  return wrapper;
+}
+
+function followTheme() {
+  const theme = location.hash.slice(1);
+  if (theme === 'dark' || theme === 'light') document.documentElement.dataset.theme = theme;
+}
+window.addEventListener('hashchange', followTheme);
+followTheme();
+
+function render(report) {
+  const landed = document.querySelector('details');
+  const open = Boolean(landed && landed.open);
+  const active = document.activeElement;
+  const key = active && active.dataset ? active.dataset.key : undefined;
+  const onSummary = Boolean(active && active.tagName === 'SUMMARY');
+  const fragment = document.createDocumentFragment();
+  fragment.append(
+    group('NEEDS YOU', report.needsYou || [], true, false),
+    group('Working', report.working || [], false, false),
+    group('Ready to land', report.readyToLand || [], false, false),
+    group('Landed', report.landed || [], false, true)
+  );
+  sections.replaceChildren(fragment);
+  const replaced = document.querySelector('details');
+  replaced.open = open;
+  if (onSummary) replaced.querySelector('summary').focus();
+  if (key) {
+    const same = Array.from(document.querySelectorAll('button.path')).find(button => button.dataset.key === key);
+    if (same) same.focus();
+  }
+  sections.setAttribute('aria-busy', 'false');
+  const count = (report.needsYou || []).length;
+  document.title = '(' + count + ') ev-orchestrator';
+  if (count !== lastCount) liveCount.textContent = count === 1 ? '1 item needs you.' : count + ' items need you.';
+  lastCount = count;
+  lastCorrect = new Date();
+  document.body.classList.remove('stale');
+  connection.textContent = 'Live';
+}
+
+function stale(message) {
+  document.body.classList.add('stale');
+  document.title = 'Not live - ev-orchestrator';
+  const when = lastCorrect ? lastCorrect.toLocaleTimeString() : 'never';
+  connection.textContent = message + ' Last correct: ' + when + '. Reconnecting...';
+}
+
+const events = new EventSource('/events');
+events.addEventListener('status', event => {
+  try { render(JSON.parse(event.data)); } catch (_) { stale('The server sent invalid status data.'); }
+});
+events.addEventListener('problem', event => {
+  try { stale(JSON.parse(event.data).error || 'The workspace cannot be read.'); }
+  catch (_) { stale('The workspace cannot be read.'); }
+});
+events.onerror = () => stale('Connection lost.');
+`
+}
+
+fn Styles() -> text {
+	return `:root {
+  color-scheme: light dark;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 13px;
+  color: CanvasText;
+  background: Canvas;
+  --border: color-mix(in srgb, CanvasText 18%, transparent);
+  --muted: color-mix(in srgb, CanvasText 62%, transparent);
+  --accent: #b54708;
+  --accent-bg: color-mix(in srgb, #f79009 14%, Canvas);
+  --problem: #c42b1c;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; --accent: #fdb022; --problem: #ff9a8f; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --accent: #fdb022; --problem: #ff9a8f; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 280px; }
+header { display: flex; gap: 16px; align-items: end; justify-content: space-between; padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }
+h1 { margin: 0; font-size: 15px; font-weight: 600; }
+header p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
+.working-note { max-width: 340px; text-align: right; }
+main { padding: 8px; }
+.group { margin: 0 0 8px; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
+.group h2, .group summary { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 0; padding: 8px 10px; font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+.group summary { cursor: pointer; }
+.group .needs { color: var(--accent); background: var(--accent-bg); font-size: 13px; font-weight: 700; }
+.count { min-width: 22px; padding: 1px 6px; border: 1px solid currentColor; border-radius: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+.items { display: grid; gap: 1px; background: var(--border); }
+.item, .empty { margin: 0; padding: 9px 10px; background: Canvas; }
+.item.important { border-left: 3px solid var(--accent); }
+.item h3 { margin: 0 0 6px; font-size: 13px; }
+.question { margin: 0 0 8px; font-size: 14px; overflow-wrap: anywhere; }
+.detail { display: grid; grid-template-columns: minmax(68px, 22%) 1fr; gap: 8px; margin: 3px 0; min-width: 0; }
+.label { color: var(--muted); }
+.value, .path { overflow-wrap: anywhere; }
+.path { justify-self: start; margin: 0; padding: 0; border: 0; color: LinkText; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+button:focus-visible, summary:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+.stale main { opacity: .58; }
+.stale #connection { color: var(--problem); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+@media (max-width: 480px) { header { align-items: start; flex-direction: column; } .working-note { text-align: left; } .detail { grid-template-columns: 68px 1fr; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; } }
+`
+}

@@ -1,0 +1,48 @@
+{
+  "name": "ev-orchestrator",
+  "displayName": "Ev Orchestrator",
+  "description": "Show the local Evadney orchestrator status screen.",
+  "version": "0.1.0",
+  "publisher": "evadney-language",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.cjs",
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": false }
+  },
+  "activationEvents": [
+    "onView:evOrchestrator.view",
+    "onCommand:evOrchestrator.openTab",
+    "onCommand:evOrchestrator.openBrowser",
+    "onCommand:evOrchestrator.restart"
+  ],
+  "contributes": {
+    "commands": [
+      { "command": "evOrchestrator.openTab", "title": "Ev Orchestrator: Open as Tab" },
+      { "command": "evOrchestrator.openBrowser", "title": "Ev Orchestrator: Open in Browser" },
+      { "command": "evOrchestrator.restart", "title": "Ev Orchestrator: Restart" }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "evOrchestrator", "title": "Ev Orchestrator", "icon": "media/orchestrator.svg" }
+      ]
+    },
+    "views": {
+      "evOrchestrator": [
+        { "type": "webview", "id": "evOrchestrator.view", "name": "Status" }
+      ]
+    },
+    "configuration": {
+      "title": "Ev Orchestrator",
+      "properties": {
+        "evOrchestrator.executable": {
+          "type": "string",
+          "default": "ROOT/evadney-lang/release/current/bin/ev",
+          "description": "Evadney executable. ROOT means the folder containing evadney-proj and evadney-examples."
+        }
+      }
+    }
+  }
+}

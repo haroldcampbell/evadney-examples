@@ -2,6 +2,7 @@ module orchestrator
 use model
 use progress
 use render
+use screen
 use state
 use std.cli
 use std.fs
@@ -13,14 +14,20 @@ type Options struct {
 	JSON bool
 }
 
+type ServeOptions struct {
+	Root text
+	Port i64
+}
+
 fn usage(message text) -> i32 {
 	if message != "" { cli.Err("ev-orchestrator: " + message + "\n")}
 	cli.Err("usage: ev-orchestrator status [--root DIR] [--json]\n")
+	cli.Err("       ev-orchestrator serve [--root DIR] [--port N]\n")
 	return 2
 }
 
 fn options(args[] text) -> (Options, text) {
-	if len(args) == 0 || args[0] != "status" { return Options{}, "expected status command"}
+	if len(args) == 0 || args[0] != "status" { return Options{}, "expected status or serve"}
 	var result Options = Options{ Root: "."}
 	var i i64 = 1
 	for i < len(args) {
@@ -96,7 +103,7 @@ fn add(report mut model.Report, item model.Item, landed bool) {
 	}
 }
 
-fn inspect(root text) -> (model.Report, text) {
+fn Inspect(root text) -> (model.Report, text) {
 	let tasks text = path.Join(root, "evadney-proj/.agents/tasks")
 	let entries, listed = fs.ListTree(tasks, 4096)
 	if listed != fs.Status.Ok{ return model.EmptyReport(), "could not read " + tasks}
@@ -116,10 +123,38 @@ fn inspect(root text) -> (model.Report, text) {
 	return report, ""
 }
 
+fn serveOptions(args[] text) -> (ServeOptions, text) {
+	var result ServeOptions = ServeOptions{ Root: ".", Port: 8765}
+	var i i64 = 1
+	for i < len(args) {
+		if args[i] == "--root" {
+			if i + 1 == len(args) { return ServeOptions{}, "--root needs a directory"}
+			result.Root = args[i + 1]
+			i += 2
+		} else if args[i] == "--port" {
+			if i + 1 == len(args) { return ServeOptions{}, "--port needs a number"}
+			let port, parsed = text.ParseI64(args[i + 1])
+			if parsed != text.ParseI64Status.Ok || port < 1 || port > 65535 {
+				return ServeOptions{}, "invalid port " + args[i + 1]
+			}
+			result.Port = port
+			i += 2
+		} else {
+			return ServeOptions{}, "unknown option " + args[i]
+		}
+	}
+	return result, ""
+}
+
 fn Run(args[] text) -> i32 {
+	if len(args) > 0 && args[0] == "serve" {
+		let selected, problem = serveOptions(args)
+		if problem != "" { return usage(problem)}
+		return screen.Serve(selected.Root, selected.Port, Inspect)
+	}
 	let selected, problem = options(args)
 	if problem != "" { return usage(problem)}
-	let report, failure = inspect(selected.Root)
+	let report, failure = Inspect(selected.Root)
 	if failure != "" {
 		cli.Err("ev-orchestrator: " + failure + "\n")
 		return 1

@@ -1,0 +1,20 @@
+module main
+use std.authority
+use std.process
+use std.cli
+use std.trace
+
+fn main() -> i32 {
+	let args = cli.Args()
+	let grant, allowed = authority.Request(trace.SystemScope.ProcessExec)
+	if ! allowed { cli.Err("probe needs process.exec\n"); return 1}
+	let result = process.Run(grant, process.Request{ Executable: "/usr/bin/python3", Directory: args[1],
+		Args: [] text { "tool/tests/http_probe.py", args[0], args[1]}, Environment: [] text {},
+		TimeoutMS: 23000, Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture,
+		StdoutBytes: 16384, StderrBytes: 16384})
+	cli.Out(text(result.Stdout))
+	cli.Err(text(result.Stderr))
+	if result.Outcome != process.Outcome.Exited || result.ExitCode != 0 { cli.Exit(1); return 1}
+	cli.Exit(0)
+	return 0
+}

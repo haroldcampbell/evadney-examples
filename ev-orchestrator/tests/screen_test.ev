@@ -1,0 +1,20 @@
+module p055Screen
+use std.test
+
+fn probe(mode text) {
+	test.Assert(test.StageFixture("ev-orchestrator", "tool"))
+	let built = test.RunEv([] text { "build", "-o", "screen.evb", "tool"})
+	if built.ExitStatus != 0 { raw.TestFail(built.Stdout + built.Stderr)}
+	let driver = test.RunEv([] text { "build", "-o", "driver.evb", "tool/tests/probe_driver.ev"})
+	if driver.ExitStatus != 0 { raw.TestFail(driver.Stderr)}
+	let result = test.RunEvWith(test.Command{ Args: [] text { "run", "driver.evb", "--", mode, raw.TestFixtureRoot(".")}, Environment: [] text { "EV_CAPABILITIES=process.exec"}})
+	if result.ExitStatus != 0 || result.Stdout != "ok\n" { raw.TestFail(result.Stdout + result.Stderr)}
+}
+fn TestV1C20() { probe("20")}
+fn TestV1C21() { probe("21")}
+fn TestV1C22() { probe("22")}
+fn TestV1C23() { probe("23")}
+fn TestV1C24() { probe("24")}
+fn TestV1C25() { probe("25")}
+fn TestV1C27() { probe("27")}
+fn TestV1C28() { probe("28")}
