@@ -219,7 +219,11 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 					let next, knownNext = json.Field(result, "next")
 					let reason, why = json.Field(result, "reason")
 					if knownNext == json.Status.Ok && why == json.Status.Ok{
-						if next.Scalar == "Ready to land" && ! taskLanded(item, landed) { item.Reason = reason.Scalar; report.ReadyToLand = append(report.ReadyToLand, item); continue}
+						if next.Scalar == "Ready to land" && ! taskLanded(item, landed) {
+							item.Reason = reason.Scalar
+							let blocked, stuck = fs.ReadText(path.Join(task, "landing.problem"), 65536)
+							if stuck == fs.ReadStatus.Ok && blocked != "" { item.Reason = "Can't land: " + blocked}
+							report.ReadyToLand = append(report.ReadyToLand, item); continue}
 						let date, exists = json.Field(result, "retryAtMS")
 						let until, ok = json.I64(date)
 						if next.Scalar == "wait" && until > 0 && ! item.Pending{ item.RetryAtMS = until; item.Reason = "Retry: " + failure.Scalar; report.Waiting = append(report.Waiting, item); continue}

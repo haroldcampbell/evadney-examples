@@ -608,6 +608,8 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 		let removing, begun = fs.Metadata(path.Join(t.Folder, "removing"))
 		if bad == "" && t.Card.Status == "Ready to land" && t.Number > 0 && (action.Kind == "Ready to land" || (begun == fs.Status.Ok && action.Kind != "continue" && ! t.Facts.Live && ! t.Facts.Unrecorded)) {
 			let landed, why = land(c, root, t)
+			// The screen shows it beside the task.
+			if fs.Publish(path.Join(t.Folder, "landing.problem"), [] byte(why), true) != fs.Status.Ok{ problem = problems(problem, "could not record the landing problem")}
 			if why != "" { problem = problems(problem, t.Name + ": " + why)}
 			if landed {
 				let moved = move(c, snapshot, t, "Landed", "")
@@ -840,7 +842,8 @@ fn land(c board.Client, root text, t Task) -> (bool, text) {
 	let resuming = marked == fs.Status.Ok
 	if ! resuming {
 		let recorded, bad = hasCommit(t)
-		if ! recorded || bad != "" { return false, bad}
+		if bad != "" { return false, bad}
+		if ! recorded { return false, "no commit was recorded, so it can't be seen on main. Move the card to Landed yourself, or answer the agent"}
 	}
 	let repos = settings.Repositories()
 	let session, found = fs.ResolvePath(t.Session)
@@ -861,7 +864,8 @@ fn land(c board.Client, root text, t Task) -> (bool, text) {
 		let link, read = fs.ReadText(path.Join(work, ".git"), 8192)
 		if read != fs.ReadStatus.Ok || text.Trim(link) != "gitdir: " + repo.Git{ return false, "unexpected .git file for " + work}
 		let changed, invalid = commits.Dirty(c.Exec, repo)
-		if changed || invalid != "" { return false, invalid}
+		if invalid != "" { return false, invalid}
+		if changed { return false, "uncommitted changes in " + repos[i]}
 		let missing, problem = commits.Git(c.Exec, repo, [] text { "rev-list", "--count", "refs/heads/main.." + repo.Branch})
 		if problem != "" || text.Trim(missing) != "0" { return false, problem}
 	}

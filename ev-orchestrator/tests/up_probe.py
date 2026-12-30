@@ -1358,13 +1358,14 @@ def case_2414():
     git(proj,"merge","--ff-only","agent/i12")
     dirty=session/"evadney-examples/change"
     dirty.touch()
-    once()
+    assert "uncommitted changes in evadney-examples" in once(expected=1)
+    assert "uncommitted changes in evadney-examples" in report()["readyToLand"][0]["reason"]
     assert dirty.exists() and board_state["status"]=="Ready to land"
     dirty.unlink()
     resultfile=task/"001.result.json"
     saved=resultfile.read_text()
     resultfile.write_text(json.dumps(dict(result(1),commits={})))
-    once()
+    once(expected=1)
     assert session.exists() and not (task/"removing").exists()
     resultfile.write_text(saved)
     (session/"scratch/link").symlink_to(home,target_is_directory=True)
@@ -1392,7 +1393,7 @@ def case_2414_no_commit():
     git(proj,"commit","-qm","Existing progress")
     scenario(dict(message="No changes"))
     advance("Ready to land")
-    once()
+    assert "no commit was recorded" in once(expected=1) and "no commit was recorded" in report()["readyToLand"][0]["reason"]
     assert not result(1)["commits"] and session.exists() and board_state["status"]=="Ready to land"
 
 def case_2416():
