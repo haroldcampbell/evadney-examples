@@ -37,7 +37,7 @@ fn Locate(root text, agent text, name text, search text) -> (Repo, text) {
 	return Repo{}, "missing Git registration for " + work
 }
 
-fn git(grant authority.Capability, repo Repo, command[] text) -> (text, text) {
+fn Git(grant authority.Capability, repo Repo, command[] text) -> (text, text) {
 	var args = settings.GitArgs(repo.Git)
 	args = append(args, "--work-tree")
 	args = append(args, repo.Work)
@@ -48,10 +48,10 @@ fn git(grant authority.Capability, repo Repo, command[] text) -> (text, text) {
 }
 
 fn indexProblem(grant authority.Capability, repo Repo) -> text {
-	let modes, problem = git(grant, repo, [] text { "ls-files", "--format=%(objectmode)"})
+	let modes, problem = Git(grant, repo, [] text { "ls-files", "--format=%(objectmode)"})
 	if problem != "" { return problem}
 	if text.Contains(modes, "160000") {
-		let unused, failed = git(grant, repo, [] text { "reset", "-q"})
+		let unused, failed = Git(grant, repo, [] text { "reset", "-q"})
 		if failed != "" { return failed}
 		return "Remove the nested repository from " + path.Base(repo.Work) + " and use scratch instead."
 	}
@@ -67,7 +67,7 @@ fn BranchProblem(repo Repo) -> text {
 fn Dirty(grant authority.Capability, repo Repo) -> (bool, text) {
 	let head = BranchProblem(repo)
 	if head != "" { return true, head}
-	let state, problem = git(grant, repo, [] text { "status", "--porcelain", "--ignore-submodules=all"})
+	let state, problem = Git(grant, repo, [] text { "status", "--porcelain", "--ignore-submodules=all"})
 	return state != "", problem
 }
 
@@ -90,12 +90,12 @@ fn Record(grant authority.Capability, repo Repo, receipt text) -> (text, text) {
 	}
 	let nested = indexProblem(grant, repo)
 	if nested != "" { return "", nested}
-	let added, problem = git(grant, repo, [] text { "add", "-A"})
+	let added, problem = Git(grant, repo, [] text { "add", "-A"})
 	if problem != "" { return "", problem}
 	let staged = indexProblem(grant, repo)
 	if staged != "" { return "", staged}
 	runs.Boundary("stage")
-	let changed, bad = git(grant, repo, [] text { "diff", "--cached", "--name-only", "--ignore-submodules=all"})
+	let changed, bad = Git(grant, repo, [] text { "diff", "--cached", "--name-only", "--ignore-submodules=all"})
 	if bad != "" { return "", bad}
 	if changed != "" {
 		let message, read = fs.ReadText(repo.Message, 8192)
@@ -106,11 +106,11 @@ fn Record(grant authority.Capability, repo Repo, receipt text) -> (text, text) {
 		if match != "" { return "", "Rewrite the commit message without AI tool attribution: '" + match + "'"}
 		let current = BranchProblem(repo)
 		if current != "" { return "", current}
-		let output, failed = git(grant, repo, [] text { "commit", "-m", message})
+		let output, failed = Git(grant, repo, [] text { "commit", "-m", message})
 		if failed != "" { return "", failed}
 		runs.Boundary("commit")
 	}
-	let id, failure = git(grant, repo, [] text { "rev-parse", "HEAD"})
+	let id, failure = Git(grant, repo, [] text { "rev-parse", "HEAD"})
 	if failure != "" { return "", failure}
 	if fs.Publish(receipt, [] byte(text.Trim(id)), true) != fs.Status.Ok{ return "", "could not publish commit receipt"}
 	if fs.Remove(repo.Message) != fs.Status.Ok{ return "", "could not remove commit message"}

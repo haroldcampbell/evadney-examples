@@ -18,7 +18,7 @@ fn prepare(caseName text) {
 }
 
 fn status(jsonOutput bool) -> test.CommandResult{
-	var args[] text = [] text { "run", "orchestrator.evb", "--", "status", "--root", "root"}
+	var args[] text = [] text { "run", "orchestrator.evb", "--", "status", "--root", "root", "--data", "data"}
 	if jsonOutput { args = append(args, "--json")}
 	return test.RunEv(args)
 }

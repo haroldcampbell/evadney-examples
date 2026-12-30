@@ -81,3 +81,25 @@ test('V1-C29 refuses outside paths, symlink escapes, traversal, and foreign mess
   retry();
   assert.equal(relayed[1].type, 'retry');
 });
+
+test('2305 diffs use the approved copy and the task worktree, including missing sides', t => {
+  const {diffPaths} = require('../paths.cjs');
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'spec-diff-')));
+  t.after(() => fs.rmSync(root, {recursive:true,force:true}));
+  const data = path.join(root, 'data');
+  const m = {agent:'i12', approvalRun:1, folder:'specs/task', file:'one.md'};
+  const copy = path.join(data, 'tasks/i12/001.spec/one.md');
+  const current = path.join(root, 'worktrees/i12/evadney-proj/specs/task/one.md');
+  for (const name of [copy, current]) fs.mkdirSync(path.dirname(name), {recursive:true});
+  fs.writeFileSync(copy, 'old');
+  assert.deepEqual(diffPaths(root,data,m), [copy,null]);
+  fs.writeFileSync(current, 'new');
+  assert.deepEqual(diffPaths(root,data,m), [copy,current]);
+  fs.unlinkSync(copy);
+  assert.deepEqual(diffPaths(root,data,m), [null,current]);
+  for (const patch of [{folder:'../specs'}, {file:'../one.md'}, {approvalRun:0}, {agent:'../i12'}]) {
+    assert.throws(() => diffPaths(root,data,{...m,...patch}));
+  }
+  fs.symlinkSync(current,copy);
+  assert.throws(() => diffPaths(root,data,m));
+});

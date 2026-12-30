@@ -4,10 +4,19 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const vscode = require('vscode');
 const { SharedServer } = require('./lifecycle.cjs');
-const { findWorkspaceRoot, resolveMilestone } = require('./paths.cjs');
+const { diffPaths, findWorkspaceRoot, resolveMilestone } = require('./paths.cjs');
 const { operations } = require('./server.cjs');
 const webview = require('./webview.cjs');
 
+const decisions = require('./decisions.cjs');
+const os = require('node:os');
+
+async function openDiff(m) {
+  const data = path.join(os.homedir(), 'Library/Application Support/ev-orchestrator');
+  const [copy, current] = diffPaths(root, data, m);
+  const uri = file => file ? vscode.Uri.file(file) : vscode.Uri.parse('ev-orchestrator-empty:/empty');
+  await vscode.commands.executeCommand('vscode.diff', uri(copy), uri(current), m.file, {viewColumn:vscode.ViewColumn.Beside});
+}
 let shared;
 let root;
 let storage;
@@ -46,7 +55,15 @@ function bind(target) {
     if (target._evDisposed || !vscode.workspace.isTrusted) return;
     if (message && message.type === 'retry' && !target._evOrigin) return show(target);
     if (target._evOrigin && webview.isTrustedMessage(message, target._evOrigin)) {
-      try { await openPath(message.path, message.agent); }
+      try {
+        if (message.type === 'diff') await openDiff(message);
+        else if (message.type === 'decide') {
+          let result;
+          try { result = await decisions.decide(target._evOrigin, target._evKey, message); }
+          catch (e) { result = {ok:false, message:e.message}; }
+          await panel.postMessage({type:'decisionResult', agent:message.agent, run:message.run, ...result});
+        } else await openPath(message.path, message.agent);
+      }
       catch (error) { vscode.window.showErrorMessage(error.message); }
     }
   });
@@ -62,6 +79,10 @@ async function show(target) {
   try {
     const server = await connect().ensure();
     if (target._evDisposed) return;
+    const key = await decisions.keychain();
+    await decisions.verify(server.url,key);
+    if (target._evDisposed || server.failure) return;
+    target._evKey = key;
     target._evOrigin = new URL(server.url).origin;
     target.webview.html = webview.page(server.url, nonce());
   } catch (error) {
@@ -88,6 +109,7 @@ function connect() {
 function activate(context) {
   if (!vscode.workspace.isTrusted) return;
   storage = context.globalStorageUri.fsPath;
+  context.subscriptions.push(vscode.workspace.registerTextDocumentContentProvider('ev-orchestrator-empty', {provideTextDocumentContent: () => ''}));
 
   const provider = {
     resolveWebviewView(view) {

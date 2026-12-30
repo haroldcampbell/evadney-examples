@@ -1,9 +1,13 @@
 'use strict';
 
+const {validDecision} = require('./decisions.cjs');
+
 function isTrustedMessage(message, serverOrigin) {
-  return Boolean(message && message.type === 'open' && message.source === 'iframe' &&
-    message.origin === serverOrigin && typeof message.path === 'string' &&
-    typeof message.agent === 'string');
+  return Boolean(message && message.source === 'iframe' &&
+    message.origin === serverOrigin && (validDecision(message) || message.type === 'open' && typeof message.path === 'string' &&
+    typeof message.agent === 'string' || message.type === 'diff' && typeof message.agent === 'string' && /^i[1-9][0-9]*$/.test(message.agent) &&
+    Number.isSafeInteger(message.approvalRun) && message.approvalRun > 0 &&
+    typeof message.folder === 'string' && typeof message.file === 'string'));
 }
 
 function page(serverUrl, nonce) {
@@ -27,9 +31,14 @@ function theme() {
 theme();
 new MutationObserver(theme).observe(document.body, {attributes: true, attributeFilter: ['class']});
 window.addEventListener('message', event => {
+  if (event.source !== frame.contentWindow && event.data && event.data.type === 'decisionResult') {
+    frame.contentWindow.postMessage(event.data, ${JSON.stringify(origin)});
+    return;
+  }
   if (event.origin !== ${JSON.stringify(origin)} || event.source !== frame.contentWindow) return;
-  if (!event.data || event.data.type !== 'open' || typeof event.data.path !== 'string' || typeof event.data.agent !== 'string') return;
-  vscode.postMessage({type:'open', path:event.data.path, agent:event.data.agent, origin:event.origin, source:'iframe'});
+  if (!event.data || !['open','decide','diff'].includes(event.data.type) || typeof event.data.agent !== 'string') return;
+  if (event.data.type === 'open' && typeof event.data.path !== 'string') return;
+  vscode.postMessage({...event.data, origin:event.origin, source:'iframe'});
 });
 </script></body></html>`;
 }

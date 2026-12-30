@@ -1,0 +1,33 @@
+module signing
+use settings
+use std.authority
+use std.hash
+use std.process
+use std.text
+
+fn lookup(grant authority.Capability, c settings.Config) -> (hash.Digest, bool) {
+	let r = process.Run(grant, process.Request{ Executable: c.Security, Directory: "/", Environment: settings.GitEnvironment("/usr/bin:/bin"), Args: [] text { "find-generic-password", "-s", c.Service, "-a", "maintainer", "-w"}, TimeoutMS: 5000, Stdout: process.StreamMode.Capture, StdoutBytes: 256})
+	if r.Outcome != process.Outcome.Exited || r.ExitCode != 0 { return hash.Digest{}, r.Outcome == process.Outcome.Exited && r.ExitCode == 44}
+	let key, ok = hash.ParseHex(text.Trim(text(r.Stdout)))
+	return key, false
+}
+
+fn LoadKey(grant authority.Capability, root text) -> (hash.Digest, text) {
+	let c, bad = settings.Load(grant, root)
+	if bad != "" { return hash.Digest{}, "could not load trusted keychain settings from main"}
+	let existing, missing = lookup(grant, c)
+	if len(existing.Bytes) == 32 { return existing, ""}
+	if missing {
+		let rand = process.Run(grant, process.Request{ Executable: "/usr/bin/openssl", Directory: "/", Args: [] text { "rand", "-hex", "32"}, TimeoutMS: 5000, Stdout: process.StreamMode.Capture, StdoutBytes: 128})
+		let hex = text.Trim(text(rand.Stdout))
+		let key, ok = hash.ParseHex(hex)
+		if rand.Outcome == process.Outcome.Exited && rand.ExitCode == 0 && ok {
+			let input = "add-generic-password -s " + c.Service + " -a maintainer -w " + hex + "\n"
+			let wrote = process.RunControlled(grant, process.Request{ Executable: c.Security, Directory: "/", Environment: settings.GitEnvironment("/usr/bin:/bin"), Args: [] text { "-i"}, TimeoutMS: 5000}, [] byte(input), fn() -> bool { return false})
+			// No update flag. If another server created the item, both read its value.
+			let winner, absent = lookup(grant, c)
+			if len(winner.Bytes) == 32 { return winner, ""}
+		}
+	}
+	return hash.Digest{}, "macOS keychain unavailable"
+}

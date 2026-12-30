@@ -9,11 +9,43 @@ use std.hash
 use std.json
 use std.path
 use std.process
+use std.time
 use std.text
 
 fn Boundary(step text) {
 	let selected, exists = cli.Env("EV_ORCHESTRATOR_STOP_AFTER")
 	if exists && selected == step { cli.Exit(79)}
+}
+
+fn probeLock(directory text) -> (fs.Lock, fs.Status) {
+	let gate = path.Join(directory, "up.probe.lock")
+	var probe, status = fs.TryLock(gate)
+	for var i = 0; i < 400 && status == fs.Status.Occupied; i ++ { time.SleepMS(5); probe, status = fs.TryLock(gate)}
+	return probe, status
+}
+
+// Serialize only lock acquisition. The poller keeps up.lock for its lifetime,
+// but never holds the probe lock while running. A second poller can therefore
+// distinguish a live poller from a command which is briefly checking up.lock.
+fn PollerLock(directory text) -> (fs.Lock, fs.Status) {
+	let probe, status = probeLock(directory)
+	if status != fs.Status.Ok{ return fs.Lock{}, status}
+	let lock, locked = fs.TryLock(path.Join(directory, "up.lock"))
+	fs.Unlock(probe)
+	return lock, locked
+}
+
+fn PollerStatus(directory text) -> text {
+	// Hold the gate through the release as well: a starting poller cannot
+	// mistake this probe for another poller.
+	let probe, status = probeLock(directory)
+	if status != fs.Status.Ok{ return "Could not check up.lock."}
+	let poller, locked = fs.TryLock(path.Join(directory, "up.lock"))
+	if locked == fs.Status.Ok{ fs.Unlock(poller)}
+	fs.Unlock(probe)
+	if locked == fs.Status.Ok{ return "up is not running."}
+	if locked == fs.Status.Occupied{ return "up is running."}
+	return "Could not check up.lock."
 }
 
 fn PrivateDir(directory text) -> text {
@@ -48,6 +80,7 @@ fn Arguments(config settings.Config, directory text, thread text, prompt text) -
 	let options = Policy(config)
 	for var i = 0; i < len(options); i ++ { args = append(args, "-c"); args = append(args, options[i])}
 	if thread == "" { args = append(args, "-C"); args = append(args, directory)} else { args = append(args, thread)}
+	args = append(args, "--")
 	return append(args, prompt)
 }
 
@@ -176,11 +209,11 @@ fn ResultLimits() -> json.Limits{
 
 fn String(value text) -> json.Value{ return json.Value{ Kind: json.Kind.String, Scalar: value}}
 
-fn PublishResult(folder text, report process.JobReport, thread text, failure text, refused text, digest text, next text, reason text, commits json.Value) -> text {
+fn PublishResult(folder text, report process.JobReport, thread text, failure text, refused text, digest text, next text, reason text, commits json.Value, spec json.Value) -> text {
 	let result = json.Value{ Kind: json.Kind.Object,
-		Names: [] text { "state", "exitCode", "thread", "failure", "refused", "digest", "next", "reason", "commits"},
+		Names: [] text { "state", "exitCode", "thread", "failure", "refused", "digest", "next", "reason", "commits", "spec"},
 		Values: [] json.Value{ String(StateName(report.State)), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI32(report.ExitCode)},
-			String(thread), String(failure), String(refused), String(digest), String(next), String(reason), commits}}
+			String(thread), String(failure), String(refused), String(digest), String(next), String(reason), commits, spec}}
 	let encoded, status = json.Emit(result, ResultLimits())
 	if status != json.Status.Ok{ return "could not encode run result within 1 MiB"}
 	if fs.Publish(folder + ".result.json", [] byte(encoded), false) != fs.Status.Ok{ return "could not publish run result"}

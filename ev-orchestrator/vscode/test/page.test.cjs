@@ -17,7 +17,7 @@ test('V1-C26 renders literal text and preserves interaction across updates', () 
     replaceChildren(...children) { this.children = children; }
     setAttribute(key, value) { this.attributes[key] = value; }
     focus() { document.activeElement = this; }
-    addEventListener() {}
+    addEventListener(name, handler) { this[name] = handler; }
   }
   const ids = Object.fromEntries(['sections', 'connection', 'live-count'].map(id => [id, new Element(id)]));
   const classes = new Set();
@@ -25,7 +25,7 @@ test('V1-C26 renders literal text and preserves interaction across updates', () 
     title: source.match(/<title>(.*?)<\/title>/)[1],
     documentElement: {dataset:{}},
     querySelector: tag => nodes.slice().reverse().find(node => node.tag === tag),
-    querySelectorAll: () => nodes.filter(node => node.tag === 'button').slice(-2),
+    querySelectorAll: selector => selector === 'button.path' ? nodes.filter(node => node.tag === 'button').slice(-2) : nodes.filter(node => node.dataset.key).reverse(),
     getElementById: id => ids[id], createElement: tag => new Element(tag),
     createDocumentFragment: () => new Element('fragment'),
     body: { classList: { add: name => classes.add(name), remove: name => classes.delete(name) } }
@@ -58,6 +58,23 @@ test('V1-C26 renders literal text and preserves interaction across updates', () 
   assert.notEqual(original, document.activeElement);
   assert.equal(document.activeElement.dataset.key, original.dataset.key);
   assert(nodes.some(node => node.tag === 'details'));
+  report.needsYou[0] = {agent:'i12', run:2, status:'awaiting approval', folder:'specs/example', code:'aabbccdd'};
+  handlers.status({data:JSON.stringify(report)});
+  const draft = document.querySelector('textarea');
+  draft.value = 'Half typed';
+  draft.input();
+  draft.focus();
+  handlers.status({data:JSON.stringify(report)});
+  assert.notEqual(draft, document.activeElement);
+  assert.equal(document.activeElement.value,'Half typed');
+  let sent;
+  window.parent.postMessage = message => { sent = message; };
+  nodes.slice().reverse().find(n => n.textContent === 'Approve').click();
+  assert.equal(sent.code,'aabbccdd');
+  assert.equal(sent.text,'Half typed');
+  assert(nodes.slice().reverse().find(n => n.textContent === 'Approve').disabled);
+  handlers.message({source:window.parent,data:{type:'decisionResult',agent:'i12',run:2,ok:false,message:'Spec changed'}});
+  assert(nodes.some(n => n.textContent === 'Spec changed'));
   events.onerror();
   assert(classes.has('stale'));
   assert.match(document.title, /Not live/);

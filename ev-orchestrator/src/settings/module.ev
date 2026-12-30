@@ -19,6 +19,8 @@ type Config struct {
 	Model text
 	Effort text
 	API text
+	Security text
+	Service text
 	Kickoff text
 }
 
@@ -63,7 +65,7 @@ fn strings(value json.Value, prefix text, names[] text) -> text {
 fn ParseConfig(source text) -> (Config, text) {
 	let value, status = json.Parse(source, json.DefaultLimits())
 	if status != json.Status.Ok{ return Config{}, "invalid orchestrator.json"}
-	var problem = keys(value, "", [] text { "schema", "board", "repository", "authors", "gh", "path", "codex"}, [] text { "api"})
+	var problem = keys(value, "", [] text { "schema", "board", "repository", "authors", "gh", "path", "codex"}, [] text { "api", "security", "keychainService"})
 	if problem != "" { return Config{}, problem}
 	let schema, parsed = json.I64(field(value, "schema"))
 	if parsed != json.Status.Ok || schema != 1 { return Config{}, "schema must be 1"}
@@ -86,6 +88,12 @@ fn ParseConfig(source text) -> (Config, text) {
 		Repository: field(value, "repository").Scalar, Gh: field(value, "gh").Scalar, Path: field(value, "path").Scalar,
 		Codex: field(codex, "executable").Scalar, Version: field(codex, "checkedVersion").Scalar,
 		Model: field(codex, "model").Scalar, Effort: field(codex, "effort").Scalar, API: "https://api.github.com/graphql"}
+	config.Security = "/usr/bin/security"
+	config.Service = "ev-orchestrator"
+	if contains(value.Names, "security") { config.Security = field(value, "security").Scalar}
+	if contains(value.Names, "keychainService") { config.Service = field(value, "keychainService").Scalar}
+	if ! text.HasPrefix(config.Security, "/") || len(config.Service) == 0 || len(config.Service) > 128 { return Config{}, "invalid keychain settings"}
+	for var i = 0; i < len(config.Service); i ++ { let c = config.Service[i]; if ! text.IsASCIIUpper(c) && ! text.IsASCIILower(c) && ! text.IsASCIIDigit(c) && c != '-' && c != '_' && c != '.' { return Config{}, "invalid keychain service"}}
 	if ! text.HasPrefix(config.Gh, "/") { return Config{}, "gh must be absolute"}
 	if ! text.HasPrefix(config.Codex, "/") { return Config{}, "codex.executable must be absolute"}
 	if contains(value.Names, "api") {

@@ -16,6 +16,12 @@ type Item struct {
 	Updated text
 	Reason text
 	OpenQuestion bool
+	Run i64
+	ApprovalRun i64
+	SpecFolder text
+	Code text
+	Changed text
+	Pending bool
 }
 
 type Report struct {

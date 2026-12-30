@@ -59,14 +59,18 @@ fn token(c Client) -> (text, text) {
 }
 
 fn request(c Client, query text, variables text) -> (json.Value, text) {
+	return send(c, query, variables, true)
+}
+
+fn send(c Client, query text, variables text, wait bool) -> (json.Value, text) {
 	let body = "{\"query\":" + quoted(query) + ",\"variables\":" + variables + "}"
 	for var attempt = 0; attempt < 2; attempt ++ {
 		let credential, problem = token(c)
-		if problem != "" { return json.Value{}, problem}
+		if problem != "" { return json.Value{ Kind: json.Kind.Invalid}, problem}
 		let response = http.Fetch(c.Network, http.ClientRequest{ URL: c.Config.API, Method: "POST", Authorization: "Bearer " + credential,
 			Headers: [] http.Header{ http.Header{ Name: "Content-Type", Value: "application/json"}}, Body: [] byte(body),
 			ConnectMS: 2500, TimeoutMS: 8000, MaxResponseBytes: 1048573})
-		if response.Outcome != http.ClientOutcome.Completed{ return json.Value{}, "GitHub request failed"}
+		if response.Outcome != http.ClientOutcome.Completed{ return json.Value{ Kind: json.Kind.Invalid}, "GitHub request failed"}
 		if response.Status == 401 && attempt == 0 { continue}
 		if response.Status == 403 || response.Status == 429 || response.Status == 200 {
 			let delay, hasDelay = http.ResultHeader(response, "Retry-After")
@@ -81,19 +85,20 @@ fn request(c Client, query text, variables text) -> (json.Value, text) {
 			// GitHub's limits reset within an hour.
 			if seconds > 3600 { seconds = 3600}
 			if seconds > 0 {
+				if ! wait { return json.Value{ Kind: json.Kind.Invalid}, "comment deferred by GitHub rate limit"}
 				cli.Err($"GitHub rate limit: waiting ${seconds} seconds. Agents keep running.\n")
 				time.SleepMS(seconds * 1000)
 			}
 		}
-		if response.Status != 200 { return json.Value{}, $"GitHub returned HTTP ${response.Status}"}
+		if response.Status != 200 { return json.Value{ Kind: json.Kind.Invalid}, $"GitHub returned HTTP ${response.Status}"}
 		let document, parsed = json.Parse(text(response.Body), json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 32})
 		let data = member(document, "data")
 		if parsed != json.Status.Ok || member(document, "errors").Kind != json.Kind.Invalid || data.Kind != json.Kind.Object{
-			return json.Value{}, "invalid or incomplete GitHub response"
+			return json.Value{ Kind: json.Kind.Invalid}, "invalid or incomplete GitHub response"
 		}
 		return data, ""
 	}
-	return json.Value{}, "GitHub authentication failed"
+	return json.Value{ Kind: json.Kind.Invalid}, "GitHub authentication failed"
 }
 
 fn pageQuery() -> text {
@@ -218,5 +223,23 @@ fn Move(c Client, snapshot Snapshot, card Card, status text) -> text {
 	let data, problem = request(c, query, variables)
 	if problem != "" { return problem}
 	if stringField(member(member(data, "updateProjectV2ItemFieldValue"), "projectV2Item"), "id") != card.ID{ return "invalid board update response"}
+	return ""
+}
+
+// A remote receipt closes the gap between GitHub accepting the comment and
+// the local receipt reaching disk.
+fn Comment(c Client, card Card, marker text, body text) -> text {
+	let vars = "{\"id\":" + quoted(card.IssueID) + "}"
+	let recent, bad = send(c, "query($id:ID!){node(id:$id){... on Issue{comments(last:100){nodes{body author{login} viewerDidAuthor}}}}}", vars, false)
+	if bad != "" { return bad}
+	let nodes = member(member(member(recent, "node"), "comments"), "nodes")
+	if nodes.Kind != json.Kind.Array{ return "could not check recent issue comments"}
+	for var i = 0; i < len(nodes.Values); i ++ {
+		if member(nodes.Values[i], "viewerDidAuthor").Truth && text.Contains(stringField(nodes.Values[i], "body"), marker) { return ""}
+	}
+	let query = "mutation($id:ID!,$body:String!){addComment(input:{subjectId:$id,body:$body}){commentEdge{node{id}}}}"
+	let reply, problem = send(c, query, "{\"id\":" + quoted(card.IssueID) + ",\"body\":" + quoted(body + "\n\n" + marker) + "}", false)
+	if problem != "" { return problem}
+	if stringField(member(member(member(reply, "addComment"), "commentEdge"), "node"), "id") == "" { return "missing comment confirmation"}
 	return ""
 }

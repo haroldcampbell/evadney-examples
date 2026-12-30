@@ -54,6 +54,19 @@ fn TestV2C2203() {
 	f.Unchanged = false
 	f.Progress = "spec drafted, awaiting approval"
 	action(f, "Needs you")
+	f.SpecProblem = "spec is uncommitted or unreadable"
+	check(decide.Next(f).Reason == "rewrite the message")
+	f.Refused = ""
+	check(text.Contains(decide.Next(f).Reason, "spec is uncommitted"))
+	action(f, "continue")
+	f.Unchanged = true
+	action(f, "Needs you")
+	f.Unchanged = false
+	f.Failure = "Signaled"
+	action(f, "Needs you")
+	f.Failure = ""
+	f.SpecProblem = ""
+	f.Refused = "rewrite the message"
 	f.Progress = "blocked"
 	action(f, "Needs you")
 	f.Progress = "handed off"

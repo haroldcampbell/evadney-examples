@@ -73,4 +73,27 @@ function resolveMilestone(root, agent, requested, fileSystem = fs) {
   return resolveAllowedPath(root, requested, fileSystem);
 }
 
-module.exports = { contains, findWorkspaceRoot, resolveAllowedPath, resolveMilestone };
+// A missing side represents an added or removed file. Both existing sides
+// must be regular files at their exact locations, with no linked ancestors.
+function diffPaths(root, data, message, fileSystem = fs) {
+  const {agent, approvalRun, folder, file} = message;
+  if (typeof agent !== 'string' || !/^i[1-9][0-9]*$/.test(agent) ||
+      !Number.isSafeInteger(approvalRun) || approvalRun < 1 || typeof folder !== 'string' ||
+      (folder !== 'specs' && !folder.startsWith('specs/')) || typeof file !== 'string' || !file.endsWith('.md') ||
+      [folder, file].some(s => s.includes('\0') || s.split('/').some(p => !p || p === '.' || p === '..'))) {
+    throw new Error('Invalid spec path.');
+  }
+  const checked = name => {
+    try {
+      if (fileSystem.realpathSync(name) !== name || !fileSystem.statSync(name).isFile()) throw new Error('Invalid spec path.');
+      return name;
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+  };
+  const copy = path.join(data, 'tasks', agent, String(approvalRun).padStart(3, '0') + '.spec', file);
+  return [checked(copy), checked(path.join(root, 'worktrees', agent, 'evadney-proj', folder, file))];
+}
+
+module.exports = { diffPaths, contains, findWorkspaceRoot, resolveAllowedPath, resolveMilestone };

@@ -26,7 +26,7 @@ fn buildProbe() {
 }
 fn runProbe(name text) {
 	let result = test.RunEv([] text { "run", "--manifest", "tool/ev.json", "driver.evb", "--", name, raw.TestFixtureRoot(".")})
-	if result.ExitStatus == 0 && ((name == "2213" && text.HasPrefix(result.Stdout, "SKIP 2213:"))) { cli.Out(result.Stdout)} else
+	if result.ExitStatus == 0 && ((name == "2213" || name == "2307") && text.HasPrefix(result.Stdout, "SKIP " + name + ":")) { cli.Out(result.Stdout)} else
 	if result.ExitStatus != 0 || result.Stdout != "ok\n" { raw.TestFail(result.Stdout + result.Stderr)}
 }
 fn integration(name text) { buildProbe(); runProbe(name)}
@@ -48,6 +48,7 @@ fn TestV2C2214() { integration("2214")}
 fn TestV2C2215() { integration("2215")}
 fn TestV2C2216() { integration("2216")}
 fn TestReviewRecovery() { integration("recovery")}
+fn TestReviewLockHolder() { integration("lock_holder")}
 fn TestReviewSlot() { integration("slot")}
 fn TestReviewIsolation() { integration("isolation")}
 fn TestReviewVersionChange() { integration("version_change")}
@@ -55,3 +56,18 @@ fn TestReviewWording() { integration("wording")}
 fn TestReviewStoppedStatus() { integration("stopped_status")}
 fn TestReviewQuiet() { integration("quiet")}
 fn TestReviewHostileRepository() { integration("hostile")}
+
+fn TestV2C2301() { integration("2301")}
+fn TestV2C2302() { integration("2302")}
+fn TestV2C2303() { integration("2303")}
+fn TestV2C2304() { integration("2304")}
+fn TestV2C2305() { integration("2305")}
+fn TestV2C2306() { integration("2306")}
+fn TestV2C2307() { integration("2307")}
+fn TestV2C2308() { integration("2308")}
+fn TestV2C2309() { integration("2309")}
+fn TestV2C2310() { integration("2310")}
+fn TestV2C2311() { integration("2311")}
+fn TestV2C2312() { integration("2312")}
+fn TestV2C2313() { integration("2313")}
+fn TestV2C2314() { integration("2314")}

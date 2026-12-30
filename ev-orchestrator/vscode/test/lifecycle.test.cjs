@@ -168,7 +168,7 @@ test('V1-C30 retries after a workspace opens', async () => {
   });
   let provider;
   const editor = {
-    workspace: { isTrusted: true, workspaceFolders: [],
+    workspace: { isTrusted: true, workspaceFolders: [], registerTextDocumentContentProvider: () => ({}),
       getConfiguration: () => ({ get: () => '/toolchain/ev' }) },
     window: { registerWebviewViewProvider: (_, value) => { provider = value; return {}; } },
     commands: { registerCommand: () => ({}) }
@@ -178,6 +178,7 @@ test('V1-C30 retries after a workspace opens', async () => {
     module, require: name => {
       if (name === 'vscode') return editor;
       if (name === './lifecycle.cjs') return { SharedServer: class { constructor() { return retrying; } } };
+      if (name === './decisions.cjs') return {keychain: async () => Buffer.alloc(32), verify: async () => {}};
       if (name === './server.cjs') return { operations: () => ({}) };
       if (name === './paths.cjs') return { findWorkspaceRoot: () => '/workspace' };
       if (name === './webview.cjs') return require('../webview.cjs');

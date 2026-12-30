@@ -1,4 +1,8 @@
 module screen
+use decisions
+use runs
+use signing
+use std.hash
 use model
 use render
 use std.authority
@@ -19,17 +23,20 @@ fn commonHeaders() -> [] http.Header{
 
 fn page(request http.Request) -> http.Response{
 	return http.Response{ Status: 200, ContentType: "text/html; charset=utf-8",
-		Headers: commonHeaders(), Body: [] byte(Page())}
+		Body: [] byte(Page())}
 }
 
-fn script(request http.Request) -> http.Response{
-	return http.Response{ Status: 200, ContentType: "text/javascript; charset=utf-8",
-		Headers: commonHeaders(), Body: [] byte(Script())}
+fn scriptHandler(root text, data text) -> fn(http.Request) -> http.Response{
+	let args = json.Value{ Kind: json.Kind.Array, Values: [] json.Value{ runs.String(root), runs.String(data)}}
+	let config, ok = json.Emit(args, runs.ResultLimits())
+	return fn(request http.Request) -> http.Response{
+		return http.Response{ Status: 200, ContentType: "text/javascript; charset=utf-8", Body: [] byte("'use strict';\nconst decisionDirectories=" + config + ";\n" + Script())}
+	}
 }
 
 fn styles(request http.Request) -> http.Response{
 	return http.Response{ Status: 200, ContentType: "text/css; charset=utf-8",
-		Headers: commonHeaders(), Body: [] byte(Styles())}
+		Body: [] byte(Styles())}
 }
 
 fn errorJSON(message text) -> text {
@@ -44,15 +51,15 @@ fn statusHandler(root text, dataDir text, inspect fn(text, text) -> (model.Repor
 	return fn(request http.Request) -> http.Response{
 		let report, failure = inspect(root, dataDir)
 		if failure != "" {
-			return http.Response{ Status: 503, ContentType: "application/json", Headers: commonHeaders(),
+			return http.Response{ Status: 503, ContentType: "application/json",
 				Body: [] byte(errorJSON(failure))}
 		}
 		let output, emitted = render.JSON(report)
 		if ! emitted {
-			return http.Response{ Status: 503, ContentType: "application/json", Headers: commonHeaders(),
+			return http.Response{ Status: 503, ContentType: "application/json",
 				Body: [] byte(`{"error":"status output exceeded its limit"}`)}
 		}
-		return http.Response{ Status: 200, ContentType: "application/json", Headers: commonHeaders(),
+		return http.Response{ Status: 200, ContentType: "application/json",
 			Body: [] byte(output)}
 	}
 }
@@ -97,7 +104,7 @@ fn streamNext(root text, dataDir text, inspect fn(text, text) -> (model.Report, 
 
 fn eventsHandler(root text, dataDir text, inspect fn(text, text) -> (model.Report, text)) -> fn(http.Request) -> http.Response{
 	return fn(request http.Request) -> http.Response{
-		return http.Response{ Status: 200, ContentType: "text/event-stream", Headers: commonHeaders(),
+		return http.Response{ Status: 200, ContentType: "text/event-stream",
 			Next: streamNext(root, dataDir, inspect)}
 	}
 }
@@ -106,24 +113,54 @@ fn secure(next fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Re
 	// std.http answers malformed requests itself, without these headers (Idea 04).
 	return fn(request http.Request) -> http.Response{
 		var response http.Response = next(request)
-		response.Headers = commonHeaders()
+		var headers = commonHeaders()
+		for var i = 0; i < len(response.Headers); i ++ { if response.Headers[i].Name == "Allow" { headers = append(headers, response.Headers[i])}}
+		response.Headers = headers
 		return response
 	}
 }
 
-fn checkHost(next fn(http.Request) -> http.Response, port text) -> fn(http.Request) -> http.Response{
-	return fn(request http.Request) -> http.Response{
-		let host, found = http.HeaderValue(request, "Host")
-		if ! found || (host != "127.0.0.1:" + port && host != "localhost:" + port) {
-			return http.Response{ Status: 403, ContentType: "text/plain; charset=utf-8",
-				Headers: commonHeaders(), Body: [] byte("Host is not allowed\n")}
+fn response(code i64, body text) -> http.Response{
+	return http.Response{ Status: code, ContentType: "text/plain; charset=utf-8", Body: [] byte(body)}
+}
+
+fn decisionRoutes(grant authority.Capability, key hash.Digest, disabled text, root text, data text, port text, next fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Response{
+	return fn(r http.Request) -> http.Response{
+		if r.Path == "/" && r.Method == "GET" && disabled != "" {
+			let html, ok = text.Replace(Page(), "<main id=", "<p role=\"status\">Decisions are off: " + disabled + "</p><main id=", 65536)
+			return http.Response{ Status: 200, ContentType: "text/html; charset=utf-8", Body: [] byte(html)}
 		}
-		if request.Method != "GET" {
-			return http.Response{ Status: 405, ContentType: "text/plain",
-				Headers: [] http.Header{ commonHeaders()..., http.Header{ Name: "Allow", Value: "GET"}},
-				Body: [] byte("Method is not allowed\n")}
+		if r.Path == "/api/decide" && r.Method == "POST" {
+			if disabled != "" { return response(503, disabled)}
+			let signature, found = http.HeaderValue(r, "X-Ev-Signature")
+			let actual, parsed = hash.ParseHex(signature)
+			let wanted, ok = hash.HMAC256(key.Bytes, [] byte("decision" + port + "\n" + text(r.Body)))
+			if ! found || ! parsed || ! ok || ! hash.Equal(actual, wanted) { return response(403, "Invalid decision signature")}
+			let body, valid = json.Parse(text(r.Body), runs.ResultLimits())
+			let run, present = json.Field(body, "run")
+			let n, number = json.I64(run)
+			let kind = decisions.StringField(body, "kind")
+			let code = decisions.StringField(body, "code")
+			if valid != json.Status.Ok || number != json.Status.Ok || n <= 0 || kind == "approve" && code == "" { return response(400, "Invalid decision")}
+			let message, bad = decisions.Apply(grant, root, data, decisions.StringField(body, "agent"), n, kind, code, decisions.StringField(body, "text"))
+			if bad != "" { return response(409, bad)}
+			return response(200, message)
 		}
-		return next(request)
+		if r.Method != "GET" || r.Path == "/api/decide" {
+			var allow = "GET"
+			if r.Path == "/api/decide" { allow = "POST"}
+			return http.Response{ Status: 405, ContentType: "text/plain", Headers: [] http.Header{ http.Header{ Name: "Allow", Value: allow}}, Body: [] byte("Method is not allowed\n")}
+		}
+		if text.HasPrefix(r.Path, "/api/proof/") {
+			if disabled != "" { return response(503, disabled)}
+			let nonce = r.Path[len("/api/proof/"):]
+			let parsed, valid = hash.ParseHex(nonce)
+			if ! valid { return response(400, "Expected 32-byte nonce in hex")}
+			let proof, ok = hash.HMAC256(key.Bytes, [] byte("server" + port + nonce))
+			let hex, good = hash.LowerHex(proof)
+			return response(200, hex)
+		}
+		return next(r)
 	}
 }
 
@@ -135,7 +172,7 @@ fn Serve(root text, port i64, dataDir text, inspect fn(text, text) -> (model.Rep
 	}
 	let routes, valid = http.Routes(
 	http.Route{ Method: "GET", Pattern: "/", Handle: page},
-	http.Route{ Method: "GET", Pattern: "/app.js", Handle: script},
+	http.Route{ Method: "GET", Pattern: "/app.js", Handle: scriptHandler(root, dataDir)},
 	http.Route{ Method: "GET", Pattern: "/app.css", Handle: styles},
 	http.Route{ Method: "GET", Pattern: "/api/status", Handle: statusHandler(root, dataDir, inspect)},
 	http.Route{ Method: "GET", Pattern: "/events", Handle: eventsHandler(root, dataDir, inspect)})
@@ -146,10 +183,17 @@ fn Serve(root text, port i64, dataDir text, inspect fn(text, text) -> (model.Rep
 	let portText text = text.FormatI64(port)
 	// std.http can't say when it is listening (Idea 04), so clients must poll.
 	cli.Out("Serving http://127.0.0.1:" + portText + "/\n")
+	let grant, granted = authority.Request(trace.SystemScope.ProcessExec)
+	var key = hash.Digest{}
+	var disabled = "process.exec unavailable"
+	if granted { key, disabled = signing.LoadKey(grant, root)}
+	if disabled != "" { cli.Err("Decisions are off: " + disabled + "\n")}
+	let handler = decisionRoutes(grant, key, disabled, root, dataDir, portText, routes)
+	let site = http.SiteRules{ Hosts: [] text { "127.0.0.1:" + portText, "localhost:" + portText}}
 	let served = http.Serve(network, http.Config{ Address: "127.0.0.1:" + portText,
 		MaxRequestBytes: 1048576, MaxResponseBytes: 1048576, MaxConcurrent: 64,
-		ReadTimeoutMS: 5000, WriteTimeoutMS: 30000, HandlerTimeoutMS: 5000,
-		ShutdownTimeoutMS: 2000}, checkHost(secure(routes), portText))
+		ReadTimeoutMS: 5000, WriteTimeoutMS: 30000, HandlerTimeoutMS: 15000,
+		ShutdownTimeoutMS: 2000}, secure(http.SameSiteOnly(site, handler)))
 	if served != http.Status.OK{
 		cli.Err("ev-orchestrator: server did not start or stopped with an error\n")
 		return 1
@@ -209,7 +253,76 @@ function milestone(value, agent) {
   return row;
 }
 
-function itemCard(item, important) {
+const drafts = new Map();
+const waiting = new Set();
+const feedback = new Map();
+let currentReport;
+
+window.addEventListener('message', event => {
+  const m = event.data;
+  if (event.source !== window.parent || !m || m.type !== 'decisionResult') return;
+  const key = m.agent + '/' + m.run;
+  if (!waiting.delete(key)) return;
+  if (m.ok) drafts.delete(key);
+  feedback.set(key, m.message);
+  if (currentReport) render(currentReport);
+});
+
+function controls(article, item, group) {
+  if (!item.run || !/^i[1-9][0-9]*$/.test(item.agent)) return;
+  const key = item.agent + '/' + item.run;
+  const embedded = window.parent !== window;
+  const terminal = 'ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb ';
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  const options = typeof decisionDirectories === 'undefined' ? '' : ' --root ' + quote(decisionDirectories[0]) + ' --data ' + quote(decisionDirectories[1]);
+  const actions = [];
+  if (group === 'NEEDS YOU' || group === 'Ready to land') {
+    actions.push('answer');
+    if (item.code && (/awaiting approval/i.test(item.status) || (item.changed || []).length)) actions.push('approve');
+  } else if (group === 'Working' && /is unrecorded$/.test(item.reason)) actions.push('stop');
+  for (const file of item.changed || []) {
+    const link = node(embedded ? 'button' : 'p', 'path', file);
+    if (embedded) {
+      link.dataset.key = key + '/diff/' + file;
+      link.addEventListener('click', () => window.parent.postMessage({type:'diff', agent:item.agent,
+        file, folder:item.folder, approvalRun:item.approvalRun}, '*'));
+    }
+    article.append(link);
+  }
+  if (!actions.length) return;
+  if (embedded && actions.includes('answer')) {
+    const box = node('textarea');
+    box.dataset.key = key + '/draft';
+    box.setAttribute('aria-label', 'Answer or approval note for ' + item.agent);
+    box.value = drafts.get(key) || '';
+    box.addEventListener('input', () => drafts.set(key, box.value));
+    article.append(box);
+  }
+  for (const kind of actions) {
+    const code = kind === 'approve' ? item.code : '';
+    if (code) article.append(detail('Spec', item.folder + ' · ' + code));
+    if (!embedded) {
+      article.append(node('code', '', terminal + kind + options + ' ' + item.agent + (code ? ' ' + code : kind === 'answer' ? ' "YOUR ANSWER"' : '')));
+      continue;
+    }
+    const label = kind[0].toUpperCase() + kind.slice(1);
+    const button = node('button', '', label);
+    button.dataset.key = key + '/' + kind;
+    button.setAttribute('aria-label', label + ' ' + item.agent);
+    button.disabled = waiting.has(key) || item.pending;
+    button.addEventListener('click', () => {
+      waiting.add(key);
+      window.parent.postMessage({type:'decide', agent:item.agent, run:item.run, kind, code, text:kind === 'stop' ? '' : drafts.get(key) || ''}, '*');
+      render(currentReport);
+    });
+    article.append(button);
+  }
+  const result = node('p', '', feedback.get(key) || (item.pending ? 'Decision recorded.' : ''));
+  result.setAttribute('role','status');
+  article.append(result);
+}
+
+function itemCard(item, important, group) {
   const article = node('article', important ? 'item important' : 'item');
   const heading = node('h3', '', item.agent || 'Unknown agent');
   article.append(heading);
@@ -218,6 +331,7 @@ function itemCard(item, important) {
   if (item.reason) article.append(detail('Reason', item.reason));
   article.append(detail('Status', item.status), milestone(item.milestone, item.agent));
   article.append(detail('Updated', item.updated));
+  controls(article,item,group);
   return article;
 }
 
@@ -228,7 +342,7 @@ function group(title, items, important, collapsed) {
   wrapper.append(heading);
   const list = node('div', 'items');
   if (important && items.length === 0) list.append(node('p', 'empty', 'Nothing needs you.'));
-  items.forEach(item => list.append(itemCard(item, important)));
+  items.forEach(item => list.append(itemCard(item, important,title)));
   wrapper.append(list);
   return wrapper;
 }
@@ -241,6 +355,7 @@ window.addEventListener('hashchange', followTheme);
 followTheme();
 
 function render(report) {
+  currentReport = report;
   const landed = document.querySelector('details');
   const open = Boolean(landed && landed.open);
   const active = document.activeElement;
@@ -258,8 +373,8 @@ function render(report) {
   replaced.open = open;
   if (onSummary) replaced.querySelector('summary').focus();
   if (key) {
-    const same = Array.from(document.querySelectorAll('button.path')).find(button => button.dataset.key === key);
-    if (same) same.focus();
+    const same = Array.from(document.querySelectorAll('[data-key]')).find(button => button.dataset.key === key);
+    if (same) { same.focus(); if (same.setSelectionRange && active.selectionStart != null) same.setSelectionRange(active.selectionStart, active.selectionEnd); }
   }
   sections.setAttribute('aria-busy', 'false');
   const count = (report.needsYou || []).length;
@@ -321,6 +436,9 @@ main { padding: 8px; }
 .items { display: grid; gap: 1px; background: var(--border); }
 .item, .empty { margin: 0; padding: 9px 10px; background: Canvas; }
 .item.important { border-left: 3px solid var(--accent); }
+.item code { display: block; overflow-wrap: anywhere; margin: 6px 0; }
+.item textarea { display: block; box-sizing: border-box; width: 100%; min-height: 4em; margin: 6px 0; font: inherit; }
+.item button + button { margin-inline-start: 4px; }
 .item h3 { margin: 0 0 6px; font-size: 13px; }
 .question { margin: 0 0 8px; font-size: 14px; overflow-wrap: anywhere; }
 .detail { display: grid; grid-template-columns: minmax(68px, 22%) 1fr; gap: 8px; margin: 3px 0; min-width: 0; }

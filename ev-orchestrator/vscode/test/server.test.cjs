@@ -18,7 +18,7 @@ test('V1-C30 builds, serves status, and cleans up the real process and artifact'
   fs.mkdirSync(tasks, {recursive: true});
   fs.writeFileSync(path.join(tasks, 'review-progress.md'), 'Status: blocked\n');
   const storage = path.join(root, 'storage');
-  const ops = operations({root, storage, executable});
+  const ops = operations({root, storage, executable, environment:{...process.env, HOME:root}});
   const artifact = await ops.build();
   try {
     const server = await ops.start(artifact);

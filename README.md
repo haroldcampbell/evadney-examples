@@ -15,7 +15,7 @@ toolchain repository under
 | Project | What it shows | Spec |
 | --- | --- | --- |
 | [`html-views`](html-views/) | A bounded HTML template renderer with layouts, named slots and partials, strict view data, context-aware escaping, and `check` and `preview` commands. | P002 · HTML views |
-| [`ev-orchestrator`](ev-orchestrator/) | A read-only status screen for agent progress: text, JSON, a live web page and a VS Code panel. | P055 V1 |
+| [`ev-orchestrator`](ev-orchestrator/) | Runs coding agents on GitHub issues, with a live screen in the terminal, a web page and a VS Code panel. | P055 |
 
 The planned `ev-*` products, such as P020 · ev-adr and P022 · ev-hub, will
 be built here unless a product's spec chooses its own repository.

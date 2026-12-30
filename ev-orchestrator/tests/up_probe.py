@@ -1,4 +1,5 @@
 import ctypes
+import hmac
 import hashlib
 import pwd
 import http.client
@@ -28,6 +29,9 @@ ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(os.getppid(), buf, len(buf))
 ev = os.fsdecode(buf.value)
 assert Path(ev).name == "ev"
 statuses = ["Backlog", "Queued", "Working", "Needs you", "Ready to land", "Landed"]
+keychain = b""
+key_lock=threading.Lock()
+comments = []
 moves = []
 queries = []
 board_state = dict(status="Queued", author="owner", editor=None, state="OPEN", body="Task", public=False)
@@ -52,7 +56,22 @@ class API(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        assert self.path == "/keychain"
+        with key_lock:
+            self.send_response(200 if keychain else 404)
+            self.end_headers()
+            self.wfile.write(keychain)
+
     def do_POST(self):
+        global keychain
+        if self.path == "/keychain":
+            value=self.rfile.read(int(self.headers["Content-Length"]))
+            with key_lock:
+                self.send_response(409 if keychain else 201)
+                if not keychain: keychain=value
+            self.end_headers()
+            return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         queries.append(request)
         q, v = request["query"], request["variables"]
@@ -63,6 +82,11 @@ class API(BaseHTTPRequestHandler):
             status, reply = responses.pop(0)
             if status == 504:
                 release_response.wait(12)
+        elif "addComment(" in q:
+            comments.append(v["body"])
+            reply = dict(data=dict(addComment=dict(commentEdge=dict(node=dict(id="comment")))))
+        elif "comments(last:" in q:
+            reply = dict(data=dict(node=dict(comments=dict(nodes=[dict(body=b,viewerDidAuthor=True) for b in comments]))))
         elif q.startswith("mutation"):
             assert "updateProjectV2ItemFieldValue" in q and v["item"] in ["card","second"]
             if v["item"] == "card": board_state["status"] = v["option"]
@@ -126,11 +150,12 @@ def setup():
     (agents / "tasks/.keep").touch()
     (agents / "guides/issue-kickoff.md").write_text("Task {{NAME}} {{ISSUE}} {{TITLE}} {{BODY}} {{RELEASE}}")
     shutil.copy(tool / "tests/fixtures/up/wt.sh", agents)
-    for name in ["codex", "gh"]:
+    (base/"keychain-port").write_text(str(server.server_port))
+    for name in ["codex", "gh","security"]:
         shutil.copy(tool / "tests/fixtures/up" / name, base / name)
         (base / name).chmod(0o700)
     (base / "version").write_text("0.180.0")
-    config = dict(schema=1, board=dict(owner="owner", number=7), repository="owner/repository",
+    config = dict(security=str(base/"security"),keychainService="fixture",schema=1, board=dict(owner="owner", number=7), repository="owner/repository",
                   authors=["owner"], gh=str(base / "gh"), path="/usr/bin:/bin",
                   codex=dict(executable=str(base / "codex"), checkedVersion="0.180.0", model="m", effort="medium"),
                   api=f"http://127.0.0.1:{server.server_port}/graphql")
@@ -215,7 +240,7 @@ def case_2202():
     for f in [data/"up.lock",task/"001.prompt",task/"001.result.json",task/"001/stdout"]:
         assert f.stat().st_mode & 0o777 == 0o600, f
     args = json.loads((base / "agent-1.json").read_text())[0]
-    assert args[1:3] == ["exec","resume"] and args[-2] == "thread-test" and "-C" not in args
+    assert args[1:3] == ["exec","resume"] and args[-3:-1] == ["thread-test","--"] and "-C" not in args
 
 
 def case_2204_start():
@@ -401,6 +426,10 @@ def case_2213():
     executable = shutil.which("codex",path="/opt/homebrew/bin:/usr/local/bin:/usr/bin")
     if not executable:
         return "SKIP 2213: codex is missing"
+    available = subprocess.run([executable, "sandbox", "--", "/usr/bin/true"], cwd=base, env=dict(env,PATH="/opt/homebrew/opt/node@22/bin:/usr/bin:/bin"), capture_output=True)
+    if b"sandbox_apply" in available.stderr:
+        return "SKIP 2213: host denied nested sandbox startup"
+    assert available.returncode==0, "Codex sandbox preflight failed"
     conf = proj/".agents/orchestrator.json"
     config = json.loads(conf.read_text())
     config["codex"]["executable"] = executable
@@ -483,7 +512,7 @@ def recovery():
     board_state["status"]="Queued"
     advance("Ready to land")
     argv,_ = json.loads((base/"agent-3.json").read_text())
-    assert argv[-2] == result(4)["thread"] == "different"
+    assert argv[-3] == result(4)["thread"] == "different"
 
 def slot():
     scenario(dict(progress="implementing",message="start"),dict(progress="handed off",message="finish"))
@@ -571,8 +600,259 @@ def quiet():
     board_state["status"]="Backlog"
     assert once() == once() == "" and moves == []
 
+def decision(kind, *args, expected=0, step=None):
+    proc = subprocess.run(cmd(kind,"i12",*args), env=dict(env, **({"EV_ORCHESTRATOR_STOP_AFTER":step} if step else {})),
+                          capture_output=True,text=True,timeout=10)
+    assert proc.returncode == expected, (kind,proc.returncode,proc.stderr)
+    return proc.stdout.strip() if not proc.returncode else proc.stderr.strip()
+
+spec_name = "specs/example/milestone.md"
+spec_body = "# Plan\n**Status:** proposed\n- [ ] first\n```md\n## Status\nkeep\n```\n## Status\nomit\n# More\nkeep again\n"
+def spec_step(status="awaiting approval", files=None):
+    return dict(progress=status,milestone=spec_name,message="Record spec",files=files if files is not None else {spec_name:spec_body})
+
+def approval_wait(*later):
+    scenario(spec_step(),*later)
+    advance("Needs you")
+    preview=decision("approve")
+    assert "milestone.md" in preview
+    return preview.splitlines()[-1]
+
+def case_2301():
+    scenario(dict(progress="blocked",message="Ask"),dict(progress="handed off",message="Finish"))
+    advance("Needs you")
+    words='--say “yes”\nwith "quotes"\n'
+    decision("answer",words)
+    advance("Ready to land")
+    argv=json.loads((base/"agent-1.json").read_text())[0]
+    assert argv[-3:]==["thread-test","--",words] and (task/"002.prompt").read_text()==words
+
+def case_2302():
+    code=approval_wait(dict(delay=30))
+    decision("approve",code,expected=79,step="spec-copy")
+    assert not (task/"001.answer.json").exists()
+    decision("approve",code,expected=79,step="answer-file")
+    once("launch",79)
+    until(lambda: (base/"agent-1.json").exists())
+    decision("stop",expected=79,step="stop-file")
+    responses.append((503,{}))
+    once(expected=1)
+    assert not (task/"002.result.json").exists()
+    once("comment",79)
+    advance("Needs you")
+    assert len(comments)==2 and (base/"counter").read_text()=="2" and result(2)["reason"]=="You stopped it"
+
+def case_2303():
+    scenario(dict(progress="blocked",message="Ask",delay=.6))
+    once()
+    decision("answer","premature",expected=1)
+    advance("Needs you")
+    for words in ["","-","approve","Approved by the maintainer, yes","x"*16385]:
+        decision("answer",words,expected=1)
+    contenders=[subprocess.Popen(cmd("answer","i12",str(i)),env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) for i in range(2)]
+    assert sorted(p.wait(5) for p in contenders)==[0,1]
+    decision("answer","late",expected=1)
+
+def case_2304():
+    code=approval_wait(spec_step("handed off",{}))
+    decision("approve","00000000",expected=1)
+    file=session/"evadney-proj"/spec_name
+    file.write_text(spec_body+"edit")
+    decision("approve",code,expected=1)
+    git(session/"evadney-proj","commit","-qam","Update spec")
+    decision("approve",code,expected=1)
+    assert not (task/"001.answer.json").exists()
+    code=decision("approve").splitlines()[-1]
+    registered=session/"evadney-proj/.git"
+    saved=registered.read_bytes()
+    registered.write_text("gitdir: /missing-fixture-registration")
+    decision("approve",code,"A note")
+    registered.write_bytes(saved)
+    advance("Ready to land")
+    assert code in (task/"002.prompt").read_text() and (task/"002.prompt").read_text().endswith("\nA note")
+
+def case_2305():
+    ignored=spec_body.replace("[ ]","[x]").replace("proposed","done").replace("omit","done")
+    old="specs/example/old.md"
+    deleted="specs/example/remove.md"
+    new="specs/example/sub/moved.md"
+    later=spec_step("handed off",{spec_name:ignored.replace("\nkeep\n","\nchanged\n"),old:None,deleted:None,new:"Move","specs/example/added.md":"Added"})
+    scenario(spec_step(files={spec_name:spec_body,old:"Move",deleted:"Remove"}),
+             spec_step("blocked",{spec_name:ignored,"specs/example/closeout.md":"Done"}),later)
+    advance("Needs you")
+    code=decision("approve").splitlines()[-1]
+    decision("approve",code)
+    until(lambda:(once(),(task/"002.result.json").exists())[1])
+    assert result(2)["spec"]["digest"]==result(1)["spec"]["digest"]
+    decision("answer","Continue")
+    until(lambda:(once(),(task/"003.result.json").exists())[1])
+    assert all(name in result(3)["reason"] for name in ["old.md","remove.md","sub/moved.md","added.md","milestone.md"])
+    assert result(3)["next"]=="Needs you"
+    report=json.loads(subprocess.check_output(cmd("status","--json"),env=env))
+    assert set(report["needsYou"][0]["changed"])=={"old.md","remove.md","sub/moved.md","added.md","milestone.md"}
+    assert (task/"001.spec/old.md").read_text()=="Move"
+
+def case_2308():
+    scenario(dict(delay=60,child=True),dict(progress="handed off",message="Finish"))
+    once()
+    until(lambda:(base/"child").exists())
+    started=time.monotonic()
+    decision("stop")
+    def gone():
+        try: os.kill(int((base/"child").read_text()),0)
+        except ProcessLookupError: return True
+        return False
+    until(gone,seconds=10)
+    assert time.monotonic()-started<10
+    advance("Needs you")
+    assert result(1)["failure"]=="" and result(1)["reason"]=="You stopped it" and session.exists()
+    decision("answer","Finish")
+    advance("Ready to land")
+
+def lock_holder():
+    # An agent can lock files that it can only read.
+    scenario(dict(delay=60))
+    once()
+    until(lambda:(base/"agent-pid").exists())
+    (task/"001.decision.lock").touch()
+    holder=subprocess.Popen([sys.executable,"-c","import fcntl,sys,time\nf=[open(p) for p in sys.argv[1:]]\nfor x in f: fcntl.flock(x,fcntl.LOCK_EX)\nprint(1,flush=True); time.sleep(60)",str(task/"001.decision.lock"),str(data/"up.probe.lock")],stdout=subprocess.PIPE)
+    children.append(holder)
+    holder.stdout.readline()
+    started=time.monotonic()
+    decision("stop")
+    assert (task/"001.stop.json").exists() and time.monotonic()-started<10
+    blocked=subprocess.run(cmd("up","--once"),env=env,capture_output=True,text=True,timeout=10)
+    assert blocked.returncode==1 and "up.lock" in blocked.stderr
+
+def case_2309():
+    code=approval_wait(dict(delay=60))
+    decision("approve",code,"PRIVATE NOTE")
+    once("comment",79)
+    until(lambda:(base/"agent-1.json").exists())
+    decision("stop")
+    advance("Needs you")
+    once()
+    assert len(comments)==2 and code in comments[0] and result(1)["spec"]["commit"] in comments[0]
+    assert all("PRIVATE NOTE" not in c and spec_body not in c for c in comments)
+
+def case_2313():
+    scenario(dict(progress="implementing",message="Work"))
+    advance("Needs you")
+    assert "three runs" in result(3)["reason"]
+    decision("answer","Continue from limit")
+    until(lambda:(once(),(task/"004.result.json").exists())[1])
+    assert result(4)["next"]=="continue"
+    # Seed an older run history at the hard limit, then resume it twice.
+    for n in range(5,21):
+        (task/f"{n:03}").mkdir()
+        record=dict(result(4),next="Needs you",reason="20 runs")
+        (task/f"{n:03}.result.json").write_text(json.dumps(record))
+    decision("answer","Another run")
+    until(lambda:(once(),(task/"021.result.json").exists())[1])
+    assert result(21)["next"]=="continue"
+
+
+def start_panel():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port=sock.getsockname()[1]
+    proc=subprocess.Popen(cmd("serve","--port",str(port)),env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    children.append(proc)
+    def ready():
+        if proc.poll() is not None: raise AssertionError("serve exited")
+        try: return wire(port,"GET","/")[0]==200
+        except OSError: return False
+    until(ready)
+    return port
+
+def wire(port,method,route,body=None,headers=None):
+    conn=http.client.HTTPConnection("127.0.0.1",port,timeout=5)
+    try:
+        conn.request(method,route,body,headers or {})
+        response=conn.getresponse()
+        return response.status,response.read()
+    finally: conn.close()
+
+def signed(port,body):
+    return hmac.new(bytes.fromhex(keychain.decode()),b"decision"+str(port).encode()+b"\n"+body,"sha256").hexdigest()
+
+def case_2306():
+    advance("Ready to land")
+    port=start_panel()
+    body=json.dumps(dict(kind="answer",agent="i12",run=1,text='-one\n"two"')).encode()
+    for sig in [None,"0"*64,signed(port+1,body),signed(port,body+b" ")]:
+        headers={"X-Ev-Signature":sig} if sig else {}
+        assert wire(port,"POST","/api/decide",body,headers)[0]==403
+        assert not (task/"001.answer.json").exists()
+    assert wire(port,"POST","/api/decide",body,{"X-Ev-Signature":signed(port,body)})[0]==200
+    once()
+    assert (task/"002.prompt").read_text()=='-one\n"two"'
+
+def case_2307():
+    exe=shutil.which("codex",path="/opt/homebrew/bin:/usr/local/bin")
+    if not exe: return "SKIP 2307: Codex unavailable"
+    code=approval_wait()
+    def sandbox(args):
+        return subprocess.run([exe,"sandbox","-c",'sandbox_mode="workspace-write"',"-c","sandbox_workspace_write.network_access=true","-c","sandbox_workspace_write.exclude_slash_tmp=true","--",*args],
+                              cwd=session,env=dict(env,PATH="/opt/homebrew/opt/node@22/bin:/usr/bin:/bin",TMPDIR=str(session/"scratch")),capture_output=True,timeout=10)
+    probe=sandbox(["/usr/bin/true"])
+    if b"sandbox_apply" in probe.stderr: return "SKIP 2307: host denied nested sandbox startup"
+    assert probe.returncode==0, "sandbox control failed"
+    # Listing the spec only reads, so it may work. Deciding writes.
+    sandbox(cmd("approve","i12"))
+    assert not (task/"001.answer.json").exists()
+    for verb,args in [("approve",[code]),("answer",["yes"])]:
+        attempted=sandbox(cmd(verb,"i12",*args))
+        assert attempted.returncode!=0
+        assert not (task/"001.answer.json").exists()
+    scenario(dict(delay=60))
+    decision("answer","Continue")
+    once()
+    until(lambda:(base/"agent-1.json").exists())
+    assert sandbox(cmd("stop","i12")).returncode!=0 and not (task/"002.stop.json").exists()
+    port=start_panel()
+    request=sandbox(["/usr/bin/curl","--silent","-o","/dev/null","-w","%{http_code}","-X","POST",f"http://127.0.0.1:{port}/api/decide"])
+    assert request.stdout==b"403" and not (task/"002.stop.json").exists()
+
+def case_2310():
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(2) as pool:
+        ports=list(pool.map(lambda _:start_panel(), range(2)))
+    assert len(keychain)==64
+    for port in ports:
+        nonce=os.urandom(32).hex()
+        status,body=wire(port,"GET","/api/proof/"+nonce)
+        assert status==200 and hmac.compare_digest(body,hmac.new(bytes.fromhex(keychain.decode()),f"server{port}{nonce}".encode(),"sha256").hexdigest().encode())
+        for route in ["/","/app.js","/api/status"]:
+            assert keychain not in wire(port,"GET",route)[1]
+    assert not any(keychain in f.read_bytes() for f in base.rglob("*") if f.is_file())
+    for p in children:
+        p.terminate()
+        out,err=p.communicate(timeout=3)
+        assert keychain not in out+err
+
+def case_2311():
+    a,b=start_panel(),start_panel()
+    nonce=os.urandom(32).hex()
+    proof=wire(b,"GET","/api/proof/"+nonce)[1]
+    assert not hmac.compare_digest(proof,hmac.new(bytes.fromhex(keychain.decode()),f"server{a}{nonce}".encode(),"sha256").hexdigest().encode())
+
+def case_2312():
+    node=shutil.which("node",path="/opt/homebrew/opt/node@22/bin:/opt/homebrew/bin:/usr/local/bin")
+    assert node
+    subprocess.run([node,"--test",str(tool/"vscode/test/page.test.cjs")],env=env,check=True,capture_output=True)
+
+def case_2314():
+    port=start_panel()
+    for headers in [{"Host":"example.org"},{"Sec-Fetch-Site":"cross-site"},{"Origin":"https://example.org"}]:
+        assert wire(port,"POST","/api/decide",b"{}",headers)[0]==403
+    assert wire(port,"GET","/",headers={"Host":"foreign.test"})[0]==403
+    assert wire(port,"DELETE","/")[0]==405
+
 cases = {
+    **{k[5:]:v for k,v in globals().items() if k.startswith("case_23")},
     "recovery": recovery,
+    "lock_holder": lock_holder,
     "slot": slot,
     "isolation": isolation,
     "version_change": version_change,

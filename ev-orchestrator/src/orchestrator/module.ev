@@ -1,4 +1,7 @@
 module orchestrator
+use decisions
+use std.authority
+use std.trace
 use model
 use progress
 use render
@@ -28,6 +31,7 @@ type ServeOptions struct {
 fn usage(message text) -> i32 {
 	if message != "" { cli.Err("ev-orchestrator: " + render.Terminal(message) + "\n")}
 	cli.Err("usage: ev-orchestrator up [--root DIR] [--data DIR] [--once] [--poll-ms N]\n       ev-orchestrator check-sandbox [--root DIR]\n       ev-orchestrator status [--root DIR] [--data DIR] [--json]\n")
+	cli.Err("       ev-orchestrator approve TASK [CODE [NOTE]] | answer TASK TEXT | stop TASK\n")
 	cli.Err("       ev-orchestrator serve [--root DIR] [--data DIR] [--port N]\n")
 	return 2
 }
@@ -165,6 +169,7 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 				n ++
 			}
 			if n > 0 {
+				item.Run = n
 				let body, read = fs.ReadText(runs.Folder(task, n) + ".result.json", 1048576)
 				if read == fs.ReadStatus.Missing{
 					item.Reason = "run " + text.FormatI64(n) + " is unrecorded"
@@ -176,12 +181,27 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 				if parsed != json.Status.Ok || known != json.Status.Ok || failure.Kind != json.Kind.String{
 					item.Reason = "unreadable run result"
 				} else {
+					let spec, knownSpec = json.Field(result, "spec")
+					item.SpecFolder = decisions.StringField(spec, "folder")
+					let digest = decisions.StringField(spec, "digest")
+					if len(digest) >= 8 && decisions.StringField(spec, "problem") == "" { item.Code = digest[: 8]}
+					for var j = n; j > 0; j -- {
+						let answer, problem = decisions.ReadDecision(runs.Folder(task, j) + ".answer.json")
+						if j == n && answer.Kind == json.Kind.Object{ item.Pending = true}
+						if decisions.StringField(answer, "kind") == "approve" {
+							let old, found = json.Field(answer, "spec")
+							item.ApprovalRun = j
+							let changed = decisions.Changed(old, spec); let joined, status = text.Join(changed, "\n", 65536); item.Changed = joined
+							break
+						}
+					}
 					let state, exists = json.Field(result, "state")
-					if exists == json.Status.Ok && state.Scalar == "Stopped" { if item.OpenQuestion{ report.NeedsYou = append(report.NeedsYou, item)}; continue}
+					if exists == json.Status.Ok && state.Scalar == "Stopped" && decisions.StringField(result, "reason") != "You stopped it" { if item.OpenQuestion{ report.NeedsYou = append(report.NeedsYou, item)}; continue}
 					item.Reason = failure.Scalar
 					let next, knownNext = json.Field(result, "next")
 					let reason, why = json.Field(result, "reason")
 					if knownNext == json.Status.Ok && why == json.Status.Ok{
+						if next.Scalar == "Ready to land" && ! taskLanded(item, landed) { item.Reason = reason.Scalar; report.ReadyToLand = append(report.ReadyToLand, item); continue}
 						if next.Scalar == "Needs you" { item.Reason = reason.Scalar; report.NeedsYou = append(report.NeedsYou, item); continue}
 						if next.Scalar == "continue" { item.Reason = reason.Scalar; report.Working = append(report.Working, item); continue}
 					}
@@ -217,7 +237,34 @@ fn serveOptions(args[] text) -> (ServeOptions, text) {
 	return result, ""
 }
 
+fn decisionCommand(args[] text) -> i32 {
+	var given = ""
+	var data = up.Data()
+	var values = [] text {}
+	for var i = 1; i < len(args); i ++ {
+		if len(values) == 0 && (args[i] == "--root" || args[i] == "--data") {
+			let opt = args[i]; i ++; if i >= len(args) { return usage("missing directory")}
+			if opt == "--root" { given = args[i]} else { data = args[i]}
+		} else { values = append(values, args[i])}
+	}
+	if len(values) < 1 || len(values) > 3 || args[0] == "answer" && len(values) != 2 || args[0] == "stop" && len(values) != 1 { return usage("expected approve TASK [CODE [NOTE]], answer TASK TEXT or stop TASK")}
+	var code = ""
+	var note = ""
+	if len(values) > 1 { if args[0] == "approve" { code = values[1]} else { note = values[1]}}
+	if len(values) > 2 { note = values[2]}
+	let grant, allowed = authority.Request(trace.SystemScope.ProcessExec)
+	if ! allowed { return usage("grant process.exec through the manifest")}
+	let root, bad = up.Root(given)
+	if bad != "" { cli.Err(render.Terminal(bad) + "\n"); return 1}
+	let message, problem = decisions.Apply(grant, root, data, values[0], 0, args[0], code, note)
+	if problem != "" { cli.Err(render.Terminal(problem) + "\n"); return 1}
+	let lines, ok = text.Split(message, "\n", 256)
+	for var i = 0; i < len(lines); i ++ { cli.Out(render.Terminal(lines[i]) + "\n")}
+	return 0
+}
+
 fn Run(args[] text) -> i32 {
+	if len(args) > 0 && (args[0] == "answer" || args[0] == "approve" || args[0] == "stop") { return decisionCommand(args)}
 	if len(args) > 0 && args[0] == "check-sandbox" {
 		var given = ""
 		if len(args) == 3 && args[1] == "--root" { given = args[2]} else if len(args) != 1 { return usage("check-sandbox accepts --root DIR")}

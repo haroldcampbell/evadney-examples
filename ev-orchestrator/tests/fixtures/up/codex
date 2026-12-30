@@ -33,6 +33,16 @@ if "progress" in step:
     tasks = repo / ".agents/tasks"
     tasks.mkdir(exist_ok=True)
     (tasks / (session.name + "-progress.md")).write_text("Status: " + step["progress"] + "\n")
+if "milestone" in step:
+    with (repo / ".agents/tasks" / (session.name + "-progress.md")).open("a") as progress:
+        progress.write("Milestone: " + step["milestone"] + "\n")
+for name, contents in step.get("files", {}).items():
+    file = repo / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    if contents is None:
+        file.unlink()
+    else:
+        file.write_text(contents)
 if "message" in step:
     (session / "commits/evadney-proj.txt").write_text(step["message"])
 if step.get("nested"):

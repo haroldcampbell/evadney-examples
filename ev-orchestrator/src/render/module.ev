@@ -87,10 +87,17 @@ fn jsonString(value text) -> json.Value{
 }
 
 fn itemJSON(item model.Item) -> json.Value{
-	return json.Value{ Kind: json.Kind.Object,
+	var v = json.Value{ Kind: json.Kind.Object,
 		Names: [] text { "agent", "status", "milestone", "question", "updated", "reason"},
 		Values: [] json.Value{ jsonString(item.Agent), jsonString(item.Status), jsonString(item.Milestone),
 			jsonString(item.Question), jsonString(item.Updated), jsonString(item.Reason)}}
+	if item.Run > 0 {
+		var files = [] json.Value{}
+		let names, ok = text.Split(item.Changed, "\n", 512); for var i = 0; i < len(names); i ++ { if names[i] != "" { files = append(files, jsonString(names[i]))}}
+		v.Names = append(v.Names, "run", "code", "folder", "approvalRun", "changed", "pending")
+		v.Values = append(v.Values, json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(item.Run)}, jsonString(item.Code), jsonString(item.SpecFolder), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(item.ApprovalRun)}, json.Value{ Kind: json.Kind.Array, Values: files}, json.Value{ Kind: json.Kind.Boolean, Truth: item.Pending})
+	}
+	return v
 }
 
 fn itemsJSON(items[] model.Item) -> json.Value{

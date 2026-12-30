@@ -10,6 +10,14 @@ type Facts struct {
 	Live bool
 	Unrecorded bool
 	Runs i64
+	SinceDecision i64
+	Decided bool
+	Answer text
+	Approval text
+	Stopped bool
+	Changed text
+	SpecProblem text
+	Approved bool
 	Failure text
 	Progress text
 	StartProblem text
@@ -33,7 +41,7 @@ fn HandedOff(status text) -> bool {
 fn Next(f Facts) -> Action{
 	let withdrawn = !f.Open || (f.Card == "" && ! f.Listed) || f.Card == "Backlog"
 	if f.Live{
-		if withdrawn { return Action{ Kind: "stop"}}
+		if withdrawn || f.Stopped{ return Action{ Kind: "stop"}}
 		if f.Card == "Working" { return Action{ Kind: "wait"}}
 		return Action{ Kind: "Working"}
 	}
@@ -45,11 +53,20 @@ fn Next(f Facts) -> Action{
 		return Action{ Kind: "Backlog"}
 	}
 	if withdrawn || f.Card == "Landed" { return Action{ Kind: "wait"}}
+	if f.Answer != "" { return resume(f, f.Answer)}
+	if f.Approval != "" { return resume(f, f.Approval)}
+	if f.Stopped{ return Action{ Kind: "Needs you", Reason: "You stopped it"}}
+	if f.Changed != "" { return Action{ Kind: "Needs you", Reason: f.Changed}}
 	if f.Card == "Queued" { return resume(f, "Requeued by the maintainer. This is not an approval.")}
 	if f.Failure != "" { return Action{ Kind: "Needs you", Reason: f.Failure}}
-	if f.Runs >= 20 { return Action{ Kind: "Needs you", Reason: "20 runs"}}
+	if(!f.Decided && f.Runs >= 20) || f.SinceDecision >= 20 { return Action{ Kind: "Needs you", Reason: "20 runs"}}
 	if f.Unchanged{ return Action{ Kind: "Needs you", Reason: "progress unchanged for three runs"}}
 	let status, lowered = text.LowerASCII(text.Trim(f.Progress))
+	// This comes after the limits, so an agent that never commits its spec stops.
+	if lowered && text.Contains(status, "awaiting approval") && f.SpecProblem != "" {
+		if f.Refused != "" { return resume(f, f.Refused)}
+		return resume(f, "The spec can't be approved yet: " + f.SpecProblem + ". Name it in the Milestone line of your progress file, and leave a commit message for it.")
+	}
 	if lowered && (text.Contains(status, "awaiting approval") || text.HasPrefix(status, "blocked")) || f.OpenQuestion{
 		if f.OpenQuestion && f.Question != "" { return Action{ Kind: "Needs you", Reason: f.Question}}
 		return Action{ Kind: "Needs you", Reason: f.Progress}
@@ -57,6 +74,7 @@ fn Next(f Facts) -> Action{
 	if f.Refused != "" { return resume(f, f.Refused)}
 	if text.HasPrefix(status, "handed off") {
 		if f.Dirty{ return resume(f, "Handed off with uncommitted files. Leave a commit message for each changed repository.")}
+		if ! f.Approved{ return Action{ Kind: "Ready to land", Reason: "No spec approval"}}
 		return Action{ Kind: "Ready to land"}
 	}
 	if text.HasPrefix(status, "starting") || text.HasPrefix(status, "spec") || text.HasPrefix(status, "implementing") {

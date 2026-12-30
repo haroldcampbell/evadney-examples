@@ -1,6 +1,7 @@
 module up
 use board
 use commits
+use decisions
 use decide
 use progress
 use render
@@ -63,12 +64,32 @@ fn key(value json.Value, name text) -> text {
 }
 
 fn readResult(folder text) -> (json.Value, text) {
-	let source, read = fs.ReadText(folder + ".result.json", 1048576)
-	if read == fs.ReadStatus.Missing{ return json.Value{ Kind: json.Kind.Invalid}, ""}
-	if read != fs.ReadStatus.Ok{ return json.Value{ Kind: json.Kind.Invalid}, "unreadable run result"}
-	let result, parsed = json.Parse(source, runs.ResultLimits())
-	if parsed != json.Status.Ok || result.Kind != json.Kind.Object{ return json.Value{ Kind: json.Kind.Invalid}, "invalid run result"}
-	return result, ""
+	return decisions.ReadDecision(folder + ".result.json")
+}
+
+fn history(t mut Task, spec json.Value) -> text {
+	for var i = t.Number; i > 0; i -- {
+		let folder = runs.Folder(t.Folder, i)
+		let answer, bad = decisions.ReadDecision(folder + ".answer.json")
+		let stop, invalid = decisions.ReadDecision(folder + ".stop.json")
+		if bad != "" || invalid != "" { return bad + invalid}
+		if i == t.Number{
+			t.Facts.Stopped = stop.Kind == json.Kind.Object
+			if decisions.StringField(answer, "kind") == "approve" { t.Facts.Approval = decisions.Prompt(answer)} else { t.Facts.Answer = decisions.Prompt(answer)}
+		}
+		if ! t.Facts.Decided && (answer.Kind == json.Kind.Object || stop.Kind == json.Kind.Object) { t.Facts.Decided = true; t.Facts.SinceDecision = t.Number - i}
+		if decisions.StringField(answer, "kind") == "approve" {
+			t.Facts.Approved = true
+			let old, ok = json.Field(answer, "spec")
+			if spec.Kind == json.Kind.Object && (key(spec, "digest") != key(old, "digest") || key(spec, "folder") != key(old, "folder")) {
+				let changed = decisions.Changed(old, spec)
+				let list, joined = text.Join(changed, ", ", 65536)
+				t.Facts.Changed = "Spec changed: " + list
+			}
+			break
+		}
+	}
+	return ""
 }
 
 fn inspect(c board.Client, root text, data text, card board.Card) -> (Task, text) {
@@ -93,6 +114,9 @@ fn inspect(c board.Client, root text, data text, card board.Card) -> (Task, text
 	let folder = runs.Folder(directory, t.Number)
 	let result, problem = readResult(folder)
 	if problem != "" { return Task{}, problem}
+	let spec, known = json.Field(result, "spec")
+	let invalid = history(mut t, spec)
+	if invalid != "" { return Task{}, invalid}
 	if result.Kind == json.Kind.Invalid{
 		t.Report = process.CheckJob(c.Exec, folder)
 		if t.Report.State == process.JobState.Unknown{ return Task{}, "unknown job state"}
@@ -104,11 +128,12 @@ fn inspect(c board.Client, root text, data text, card board.Card) -> (Task, text
 	t.Facts.Refused = key(result, "refused")
 	let progressProblem = progressFacts(t, key(result, "digest"), mut t.Facts)
 	if progressProblem != "" { return Task{}, progressProblem}
+	t.Facts.SpecProblem = key(spec, "problem")
 	return t, ""
 }
 
 fn progressFacts(t Task, digest text, facts mut decide.Facts) -> text {
-	facts.Unchanged = t.Number >= 3 && digest != ""
+	facts.Unchanged = t.Number >= 3 && (!facts.Decided || facts.SinceDecision >= 3) && digest != ""
 	for var i = 1; i < 3 && facts.Unchanged; i ++ {
 		let earlier, unreadable = readResult(runs.Folder(t.Folder, t.Number - i))
 		if unreadable != "" { return unreadable}
@@ -148,6 +173,15 @@ fn newestThread(folder text, number i64) -> text {
 
 fn record(c board.Client, root text, t Task) -> text {
 	let folder = runs.Folder(t.Folder, t.Number)
+	let lock, locked = fs.TryLock(folder + ".decision.lock")
+	if locked != fs.Status.Ok{ return "decision being recorded"}
+	let result = recordLocked(c, root, t)
+	fs.Unlock(lock)
+	return result
+}
+
+fn recordLocked(c board.Client, root text, t Task) -> text {
+	let folder = runs.Folder(t.Folder, t.Number)
 	let thread = newestThread(t.Folder, t.Number - 1)
 	let runThread = runs.Thread(folder)
 	var failure = runs.Failure(folder, t.Report, runThread)
@@ -180,18 +214,43 @@ fn record(c board.Client, root text, t Task) -> text {
 		facts.Dirty = changed
 		facts.Failure = wrong
 	}
+	let spec = decisions.Summary(decisions.Snapshot(c.Exec, root, t.Name))
+	var recorded = t
+	recorded.Facts = facts
+	let bad = history(mut recorded, spec)
+	if bad != "" { return bad}
+	facts = recorded.Facts
+	if facts.Decided && facts.SinceDecision < 3 { facts.Unchanged = false}
+	if facts.Stopped{ failure = ""; facts.Failure = ""}
+	facts.SpecProblem = key(spec, "problem")
 	let next = decide.Next(facts)
-	return runs.PublishResult(folder, t.Report, runThread, failure, refused, digest, next.Kind, next.Reason, ids)
+	return runs.PublishResult(folder, t.Report, runThread, failure, refused, digest, next.Kind, next.Reason, ids, spec)
 }
 
 fn ignored() -> text { return "ignored: its author or last editor is not in authors in orchestrator.json"}
 
 fn start(c board.Client, root text, snapshot board.Snapshot, t Task, reason text) -> (bool, text) {
+	if t.Number == 0 { return launch(c, root, snapshot, t, reason)}
+	let folder = runs.Folder(t.Folder, t.Number)
+	let lock, locked = fs.TryLock(folder + ".decision.lock")
+	if locked != fs.Status.Ok{ return false, ""}
+	// A decision can arrive between the board pass and reserving the next run.
+	let current, bad = decisions.ReadDecision(folder + ".answer.json")
+	var started = false
+	var problem = bad
+	let prompt = decisions.Prompt(current)
+	if bad == "" && (prompt == "" || prompt == reason) { started, problem = launch(c, root, snapshot, t, reason)}
+	fs.Unlock(lock)
+	return started, problem
+}
+
+fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason text) -> (bool, text) {
 	let fresh, invalid = board.Refresh(c, t.Card, snapshot.Project)
 	if invalid != "" { return false, "GitHub recheck: " + invalid}
 	if fresh.ID == "" || ! fresh.Open || fresh.Status != t.Card.Status{ return false, ""}
 	if ! board.Allowed(c, fresh.Author) || ! board.Allowed(c, fresh.Editor) { return false, ignored()}
 	let thread = newestThread(t.Folder, t.Number)
+	if thread == "" && (t.Facts.Answer != "" || t.Facts.Approval != "") { return false, "cannot resume: missing session id"}
 	var prompt = reason
 	if thread == "" {
 		let release, resolved = fs.ResolvePath(path.Join(root, "evadney-lang/release/current"))
@@ -300,13 +359,50 @@ fn saveStartProblem(folder text, failure text) -> text {
 	return ""
 }
 
+fn comments(c board.Client, t Task) -> text {
+	if t.Card.IssueID == "" { return ""}
+	for var n = 1; n <= t.Number; n ++ {
+		let folder = runs.Folder(t.Folder, n)
+		let kinds = [] text { "stop", "answer"}
+		for var j = 0; j < len(kinds); j ++ {
+			let file = folder + "." + kinds[j]
+			let receipt, recorded = fs.Metadata(file + ".comment")
+			if recorded == fs.Status.Ok{ continue}
+			let v, bad = decisions.ReadDecision(file + ".json")
+			if bad != "" { return bad}
+			let kind = key(v, "kind")
+			if kind != "approve" && kind != "stop" { continue}
+			let marker = "<!-- ev-orchestrator " + t.Name + " " + text.FormatI64(n) + " " + kind + " -->"
+			var body = "Approved " + key(v, "code") + " at " + key(v, "commit")
+			if kind == "stop" {
+				let result, wrong = readResult(folder)
+				if result.Kind != json.Kind.Object{ continue}
+				let spec, found = json.Field(result, "spec")
+				body = "Stopped run " + text.FormatI64(n)
+				if key(spec, "commit") != "" { body += " at " + key(spec, "commit")}
+				let digest = key(spec, "digest")
+				if len(digest) >= 8 { body += " (" + digest[: 8] + ")"}
+			}
+			let problem = board.Comment(c, t.Card, marker, body)
+			if problem != "" { return problem}
+			runs.Boundary("comment")
+			if fs.Publish(file + ".comment", [] byte(marker), false) != fs.Status.Ok{ return "could not save comment receipt"}
+		}
+	}
+	return ""
+}
+
 fn pass(c board.Client, root text, data text, paused text, startup bool) -> (bool, text) {
 	var recorded = false
+	let stopProblem = decisions.RecoverStops(c.Exec, data)
 	let snapshot, bad = board.Read(c)
-	if bad != "" && (startup || ! text.HasPrefix(bad, "settings:")) { return false, bad}
+	if bad != "" && (startup || ! text.HasPrefix(bad, "settings:")) {
+		return false, problems(bad, stopProblem)
+	}
 	let observed, unknown = observe(c, root, data, snapshot)
 	var problem = problems(problems(paused, bad), unknown)
 	var busy = problem != ""
+	problem = problems(problem, stopProblem)
 	var tasks = [] Task{}
 	for var phase = 0; phase < 4; phase ++ {
 		for var i = 0; i < len(observed); i ++ { if priority(observed[i]) == phase { tasks = append(tasks, observed[i])}}
@@ -354,7 +450,19 @@ fn pass(c board.Client, root text, data text, paused text, startup bool) -> (boo
 		} else if bad == "" { issue = move(c, snapshot, t, action.Kind, action.Reason)}
 		if issue != "" { problem = problems(problem, t.Name + ": " + issue); busy = true}
 	}
+	if bad == "" { for var i = 0; i < len(tasks); i ++ { problem = problems(problem, comments(c, tasks[i]))}}
 	return recorded, problem
+}
+
+fn decisionCount(data text) -> i64 {
+	let tasks = path.Join(data, "tasks")
+	let names, ok = fs.ListDirectory(tasks, 4096)
+	var count i64 = 0
+	for var i = 0; i < len(names); i ++ {
+		let entries, found = fs.ListDirectory(path.Join(tasks, names[i]), 4096)
+		for var j = 0; j < len(entries); j ++ { if text.HasSuffix(entries[j], ".answer.json") || text.HasSuffix(entries[j], ".stop.json") { count ++}}
+	}
+	return count
 }
 
 fn runLocked(exec authority.Capability, network authority.Capability, root text, data text, poll i64, once bool) -> text {
@@ -371,13 +479,16 @@ fn runLocked(exec authority.Capability, network authority.Capability, root text,
 			let latest, bad = settings.Load(exec, root)
 			if bad == "" { client.Config = latest} else { paused = "fix settings on main: " + bad}
 		}
+		let baseline = decisionCount(data)
 		let recorded, problem = pass(client, root, data, paused, startup)
 		if startup && text.HasPrefix(problem, "settings:") { return problem}
 		startup = false
 		if once { return problem}
 		if problem != "" && problem != previous { cli.Err(render.Terminal(problem) + "\n")}
 		previous = problem
-		if recorded && poll > 1000 { time.SleepMS(1000)} else { time.SleepMS(poll)}
+		var remaining = poll
+		if recorded && remaining > 1000 { remaining = 1000}
+		for remaining > 0 { var delay = remaining; if delay > 1000 { delay = 1000}; time.SleepMS(delay); remaining -= delay; if remaining > 0 && decisionCount(data) != baseline { break}}
 	}
 	return ""
 }
@@ -408,7 +519,7 @@ fn Run(args[] text) -> text {
 	if failed != "" { return failed}
 	let dir, resolved = fs.ResolvePath(data)
 	if resolved != fs.Status.Ok{ return "could not resolve data directory"}
-	let lock, locked = fs.TryLock(path.Join(dir, "up.lock"))
+	let lock, locked = runs.PollerLock(dir)
 	if locked != fs.Status.Ok{ return "could not acquire up.lock; another up may be running"}
 	let result = runLocked(exec, network, absolute, dir, poll, once)
 	fs.Unlock(lock)

@@ -51,7 +51,7 @@ async function ready(url, child) {
   return false;
 }
 
-function operations({ root, executable, storage }) {
+function operations({ root, executable, storage, environment = process.env }) {
   let buildChild = null;
   const made = new Map();
   return {
@@ -62,7 +62,7 @@ function operations({ root, executable, storage }) {
       made.set(artifact, directory);
       buildChild = childProcess.spawn(executable, ['build', '-o', artifact,
         path.join(root, 'evadney-examples', 'ev-orchestrator')], {
-        cwd: root, env: process.env, shell: false, stdio: ['ignore', 'pipe', 'pipe']
+        cwd: root, env: environment, shell: false, stdio: ['ignore', 'pipe', 'pipe']
       });
       try {
         const result = await output(buildChild);
@@ -78,7 +78,7 @@ function operations({ root, executable, storage }) {
       const url = `http://127.0.0.1:${port}/`;
       const child = childProcess.spawn(executable,
         ['run', artifact, '--', 'serve', '--root', root, '--port', String(port)], {
-          cwd: root, env: { ...process.env, EV_CAPABILITIES: 'network' }, shell: false,
+          cwd: root, env: { ...environment, EV_CAPABILITIES: 'network,process.exec' }, shell: false,
           stdio: ['ignore', 'pipe', 'pipe']
         });
       const server = new EventEmitter();

@@ -1,0 +1,23 @@
+#!/usr/bin/python3
+"""Keep the fixture key in the parent's memory. Only its loopback port is on disk."""
+import http.client
+import sys
+from pathlib import Path
+
+base = Path(__file__).resolve().parent
+client = http.client.HTTPConnection("127.0.0.1", int((base / "keychain-port").read_text()), timeout=2)
+if sys.argv[1:] == ["find-generic-password", "-s", "fixture", "-a", "maintainer", "-w"]:
+    client.request("GET", "/keychain")
+    response = client.getresponse()
+    if response.status == 404:
+        sys.exit(44)
+    assert response.status == 200
+    sys.stdout.buffer.write(response.read())
+elif sys.argv[1:] == ["-i"]:
+    words = sys.stdin.readline().split()
+    if words[:-1] != ["add-generic-password", "-s", "fixture", "-a", "maintainer", "-w"]:
+        sys.exit(1)
+    client.request("POST", "/keychain", body=words[-1])
+    sys.exit(0 if client.getresponse().status == 201 else 1)
+else:
+    sys.exit(1)
