@@ -7,10 +7,11 @@ import sys
 import time
 
 base = Path(__file__).resolve().parent
+claude = Path(sys.argv[0]).name == "claude"
 if sys.argv[1:] == ["--version"]:
     with (base/"version-checks").open("a") as count:
         count.write("check\n")
-    print("codex-cli " + (base / "version").read_text())
+    print("2.1.345 (Claude Code)" if claude else "codex-cli " + (base / "version").read_text())
     sys.exit()
 session = Path.cwd()
 counter = base / "counter"
@@ -21,12 +22,18 @@ scenario = json.loads((base / "scenario").read_text())
 step = scenario[min(n, len(scenario) - 1)]
 (base / f"agent-{n}.json").write_text(json.dumps([sys.argv, dict(os.environ)]))
 if step.get("thread", True):
-    print(json.dumps(dict(type="thread.started", thread_id=step.get("id","thread-test"))), flush=True)
+    thread = step.get("id", "thread-test")
+    print(json.dumps(dict(type="system", subtype="init", session_id=thread) if claude else dict(type="thread.started", thread_id=thread)), flush=True)
 if "claimed_status" in step:
     print(json.dumps(dict(type="item.completed", item={"type":"agent_message","text":step["claimed_status"]})), flush=True)
 if "child" in step:
     child = subprocess.Popen(["/bin/sleep", "600"])
     (base / "child").write_text(str(child.pid))
+for i in range(step.get("beats", 0)):
+    print("activity",file=sys.stderr,flush=True)
+    time.sleep(.1)
+for event in step.get("early", []):
+    print(json.dumps(event), flush=True)
 time.sleep(step.get("delay", 0))
 repo = session / "evadney-proj"
 if "progress" in step:
@@ -78,4 +85,10 @@ if step.get("link_repository"):
     repo.symlink_to(session.parent.parent / "evadney-proj", target_is_directory=True)
 if "error" in step:
     print(json.dumps(dict(type="error", message=step["error"])), flush=True)
+for event in step.get("events", []):
+    print(json.dumps(event), flush=True)
+if claude and "events" not in step:
+    print(json.dumps(dict(type="result", subtype="success", is_error=False)), flush=True)
+if "stderr" in step:
+    print(step["stderr"], file=sys.stderr)
 sys.exit(step.get("code", 0))

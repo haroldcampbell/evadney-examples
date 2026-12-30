@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 mode, workspace = sys.argv[1:]
 base = Path(workspace).resolve()
 tool = base / "tool"
-root = base / "root"
+root = base / ("root with ' quote" if mode == "2407" else "root")
 data = base / "data"
 home = base / "home"
 home.mkdir(exist_ok=True)
@@ -45,7 +45,7 @@ def git(repo, *args):
     return subprocess.check_output(["/usr/bin/git", *args], cwd=repo, env=env, text=True).strip()
 
 def card():
-    return dict(id="card", project={"id": "p"}, isArchived=False, status=dict(name=board_state["status"]),
+    return dict(id="card", project={"id": "p"}, isArchived=False, harness=dict(name=board_state.get("harness","")), status=dict(name=board_state["status"]),
                 content=dict(__typename="Issue", id="issue", number=12, title="Issue", body=board_state["body"],
                              author=dict(login=board_state["author"]), editor=board_state["editor"], lastEditedAt=board_state.get("lastEditedAt"),
                              repository=dict(nameWithOwner="owner/repository"), state=board_state["state"]))
@@ -73,6 +73,7 @@ class API(BaseHTTPRequestHandler):
             self.end_headers()
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        time.sleep(board_state.get("delay",0))
         queries.append(request)
         q, v = request["query"], request["variables"]
         status = 200
@@ -111,7 +112,7 @@ class API(BaseHTTPRequestHandler):
         body = json.dumps(reply).encode()
         self.send_response(status)
         if status == 429:
-            self.send_header("Retry-After","1")
+            self.send_header("Retry-After", str(board_state.get("retry",1)))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         try:
@@ -163,6 +164,13 @@ def setup():
     git(proj, "add", ".agents")
     git(proj, "commit", "-qm", "settings")
     scenario(dict(progress="handed off", message="Finish task"))
+
+def configure(**changes):
+    file = proj/".agents/orchestrator.json"
+    config = json.loads(file.read_text())
+    config.update(changes)
+    file.write_text(json.dumps(config))
+    git(proj, "commit", "-qam", "Configure case")
 
 def scenario(*steps):
     (base / "scenario").write_text(json.dumps(steps))
@@ -308,7 +316,10 @@ def case_2208():
     responses.append((429,{}))
     start = time.monotonic()
     once(expected=1)
-    assert time.monotonic()-start >= 1
+    assert "github.retry" in [file.name for file in data.iterdir()]
+    requests = len(queries)
+    once(expected=1)
+    assert len(queries) == requests
     paging = True
     responses.extend([(401,{}),(503,{})])
     scenario(dict(delay=600))
@@ -489,6 +500,7 @@ def case_2215():
 
 
 def case_2216():
+    configure(limits=dict(retryMS=1))
     scenario(dict(code=1,error="line\n\033[31m"))
     once()
     output = []
@@ -503,9 +515,8 @@ def recovery():
     scenario(dict(thread=False,code=1),dict(id="fresh",progress="implementing",message="start"),
              dict(id="different",progress="implementing again",message="next"),
              dict(id="different",progress="handed off",message="finish"))
-    advance("Needs you")
-    board_state["status"] = "Queued"
-    once()
+    configure(limits=dict(retryMS=1))
+    until(lambda: (once(), (task/"002").exists())[1])
     assert (task/"002.prompt").read_text() == (task/"001.prompt").read_text()
     advance("Needs you")
     assert "different thread id" in result(3)["failure"]
@@ -849,8 +860,287 @@ def case_2314():
     assert wire(port,"GET","/",headers={"Host":"foreign.test"})[0]==403
     assert wire(port,"DELETE","/")[0]==405
 
+def claude_config(**changes):
+    shutil.copy(base/"codex", base/"claude")
+    configure(claude=dict(executable=str(base/"claude"), checkedVersion="2.1.345", model="sonnet", effort="high"), **changes)
+
+def case_2401():
+    claude_config(harness="Claude")
+    scenario(dict(progress="implementing", message="Begin"), dict(progress="blocked", message="Ask"),
+             dict(progress="handed off\n\n## Waiting on the maintainer\n- None.", message="Finish"))
+    advance("Needs you")
+    words = '--one "line"\nand another\n'
+    decision("answer", words)
+    advance("Ready to land")
+    for i in range(3):
+        check_claude_launch(i)
+    assert (task/"003.prompt").read_text() == words
+
+def check_claude_launch(i):
+    argv, actual = json.loads((base/f"agent-{i}.json").read_text())
+    envfile = task/f"{i+1:03}.env"
+    expected = dict(env, TMPDIR=str(session/"scratch"), CLAUDE_CODE_TMPDIR=str(session/"scratch"),
+                    CLAUDE_ENV_FILE=str(envfile), DISABLE_AUTOUPDATER="1")
+    baseline = json.loads(subprocess.check_output(["/usr/bin/python3","-c",
+        "import json,os;print(json.dumps(dict(os.environ)))"],env=expected))
+    assert actual == baseline
+    assert subprocess.check_output(["/bin/sh","-c",'. "$1" && echo "$TMPDIR"', "sh",str(envfile)],env={}).decode().strip() == expected["TMPDIR"]
+    policy = json.loads(argv[argv.index("--settings")+1])
+    denied = [str(data)]
+    for parent in [root,session]:
+        denied.extend(str(parent/name/".git") for name in ["evadney-proj","evadney-lang","evadney-examples"])
+    denied.extend([str(session/".claude"),"/private/tmp/claude","/private/tmp/claude-*/-*","/private/tmp/claude-*/-*/**","/private/tmp/claude-*/s","/private/tmp/claude-*/s/**"])
+    assert policy == dict(attribution=False,disableAllHooks=True,autoMemoryEnabled=False,
+        permissions=dict(defaultMode="dontAsk",allow=[f"Edit(/{session}/**)","Bash"],deny=[f"Edit(/{session}/*/.git)",f"Edit(/{session}/.claude/**)",f"Edit(/{data}/**)"]),
+        sandbox=dict(enabled=True,failIfUnavailable=True,autoAllowBashIfSandboxed=True,allowUnsandboxedCommands=False,
+                     filesystem=dict(denyWrite=denied),network=dict(allowLocalBinding=True,strictAllowlist=True,allowedDomains=[])))
+    assert argv[1:] == ["-p","--output-format","stream-json","--verbose","--setting-sources","","--settings",argv[8],"--strict-mcp-config","--disable-slash-commands","--no-chrome","--permission-mode","dontAsk","--permission-prompts","none","--tools","Bash,Read,Edit,Write,Glob,Grep","--model","sonnet","--effort","high",*(["--resume","thread-test"] if i else []),"--",(task/f"{i+1:03}.prompt").read_text()]
+
+def case_2402():
+    for name in ["other","Claude"]:
+        board_state.update(status="Queued",harness=name)
+        advance("Needs you")
+        assert not session.exists()
+    claude_config()
+    board_state.update(status="Queued", harness="Claude")
+    scenario(dict(progress="implementing",message="Begin"),dict(progress="handed off",message="Finish"))
+    once()
+    board_state["harness"]="Codex"
+    advance("Ready to land")
+    assert all(json.loads((base/f"agent-{i}.json").read_text())[0][0]==str(base/"claude") for i in range(2))
+
+def case_2404():
+    claude_config()
+    second=card()
+    second.update(id="second")
+    second["content"].update(id="second-issue",number=13)
+    extra_cards.append(second)
+    (base/"version").write_text("old")
+    board_state["harness"]="Claude"
+    assert "checkedVersion" in once(expected=1)
+    until((base/"agent-0.json").exists)
+    assert not (root/"worktrees/i13").exists() and (task/"harness").read_text()=="Claude"
+
+def case_2405():
+    claude_config()
+    for harness in ["Claude","Codex"]:
+        def assistant(error):
+            return dict(type="assistant",error=error)
+        end=dict(type="result",subtype="success",is_error=True)
+        def failed(message):
+            return dict(type="turn.failed",error=dict(message=message))
+        reset=int(time.time())+3600
+        quote='{"type":"assistant","error":"model_not_found"}\n' + "You've hit your usage limit. No conversation found with session ID: invalid"
+        if harness=="Claude":
+            cases=[
+                ("transient",[assistant("server_error"),dict(end,result="ENOTFOUND")]),
+                ("refused", [assistant("model_not_found"), dict(end,api_error_status=404)]),
+                ("refused", [assistant("authentication_failed"), end]),
+                ("refused", [assistant("billing_error"), end]),
+                ("transient",[assistant("server_error"),dict(end,result="API Error: Connection refused (ECONNREFUSED)")]),
+                ("transient",[dict(type="rate_limit_event",rate_limit_info=dict(status="allowed",resetsAt=reset,rateLimitType="five_hour")),assistant("rate_limit"),end]),
+                ("transient",[assistant("overloaded"),end]),
+                ("lost",[dict(end,subtype="error_during_execution",errors=["No conversation found with session ID: old"])]),
+                ("failure",[assistant("unknown"),end]),
+                ("failure",[dict(type="assistant",message=dict(content=[dict(text=quote)])),dict(type="user",message=dict(content=[dict(type="tool_result",content=quote)])),end])]
+        else:
+            cases=[
+                ("refused",[failed("The 'x' model is not supported when using Codex with a ChatGPT account.")]),
+                ("transient",[dict(type="error",message="Reconnecting... waiting for network (1/5)")]),
+                ("transient",[failed("You've hit your usage limit. Please try again at 5:00 PM.")]),
+                ("lost",[]),
+                ("failure",[failed("unknown")]),
+                ("failure",[dict(type="item.completed",item=dict(type="agent_message",text=quote)),dict(type="item.completed",item=dict(type="command_execution",aggregated_output=quote))])]
+            for msg in ["stream disconnected before completion: EOF","error sending request","exceeded retry limit, last status: 503","Connection failed: timeout","Selected model is at capacity","We're currently experiencing high demand"]:
+                cases.append(("transient",[dict(type="error",message="Reconnecting... waiting for network"),failed(msg)]))
+            for msg in ["exceeded retry limit, last status: 401","Please log out and sign in again","Quota exceeded","out of credits"]:
+                cases.append(("refused",[failed(msg)]))
+        for expected,events in cases:
+            step=dict(events=events,code=1,thread=False)
+            if expected=="lost" and harness=="Codex":
+                step["stderr"]="Error: thread/resume: thread/resume failed: no rollout found for thread id old"
+            scenario(step)
+            board_state.update(status="Queued",harness=harness)
+            once()
+            until(lambda: (once(), (task/"001.result.json").exists())[1])
+            r=result(1)
+            assert r["class"]==expected,(harness,events,r)
+            if any(e.get("type")=="rate_limit_event" for e in events):
+                assert r["retryAtMS"]==reset*1000
+            if harness=="Codex" and any("try again at" in str(e) for e in events):
+                reset_time = time.localtime(r["retryAtMS"]/1000)
+                assert (reset_time.tm_hour,reset_time.tm_min)==(17,0)
+            # Keep the clean worktrees, but start a new task history for each recording.
+            shutil.rmtree(task)
+        for limits,step,state in [
+            (dict(runMS=300),dict(delay=5),"TimedOut"),
+            (dict(outputBytes=1024),dict(events=[dict(type="ignored",text="x"*4096)]),"OutputLimit")
+        ]:
+            configure(limits=limits)
+            scenario(step)
+            board_state.update(status="Queued",harness=harness)
+            once()
+            until(lambda: (once(), (task/"001.result.json").exists())[1])
+            assert result(1)["state"]==state and result(1)["class"]=="failure", result(1)
+            shutil.rmtree(task)
+        if harness=="Codex":
+            configure(limits=dict(runMS=700))
+            for later in [[],[dict(type="item.started")],[dict(type="turn.completed")]]:
+                scenario(dict(early=[dict(type="error",message="Reconnecting... waiting for network")]+later,delay=5))
+                board_state["status"]="Queued"
+                once()
+                until(lambda: (once(), (task/"001.result.json").exists())[1])
+                assert result(1)["class"]==("failure" if later else "transient")
+                shutil.rmtree(task)
+            configure(limits=dict(silenceMS=300))
+            scenario(dict(early=[dict(type="error",message="Reconnecting... waiting for network")],delay=10))
+            board_state["status"]="Queued"
+            poll=subprocess.Popen(cmd("up","--poll-ms","50"),env=env,stdout=subprocess.DEVNULL)
+            children.append(poll)
+            until((task/"001.result.json").exists)
+            poll.terminate()
+            poll.wait(5)
+            assert result(1)["class"]=="transient" and (task/"001.silence").exists()
+            shutil.rmtree(task)
+        configure(limits={})
+
+    (base/"counter").unlink()
+    lost_answer("Codex")
+    shutil.rmtree(task)
+
+    # Seed completed attempts so the terminal transient limit can be checked
+    # without launching 24 processes or waiting through an hour-long backoff.
+    task.mkdir()
+    for n in range(1,24):
+        (task/f"{n:03}").mkdir()
+        (task/f"{n:03}.result.json").write_text(json.dumps(dict(thread="thread-test",failure="network",
+            next="wait",reason="network",retryAtMS=1,**{"class":"transient"})))
+    scenario(dict(code=1,events=[dict(type="error",message="Reconnecting... waiting for network (1/5)")]))
+    board_state.update(status="Working", harness="Codex")
+    advance("Needs you")
+    assert result(24)["class"]=="transient" and result(24)["retryAtMS"]==0 and "network" in result(24)["reason"], result(24)
+    decision("answer","try again")
+    until(lambda: (once(), (task/"025.result.json").exists())[1])
+    assert result(25)["retryAtMS"] > time.time()*1000
+
+
+def case_2405_free():
+    # A lost network costs no run: not as progress left unchanged, and not of the 20.
+    offline=dict(code=1,events=[dict(type="error",message="Reconnecting... waiting for network (1/5)")])
+    configure(limits=dict(transientMS=1))
+    scenario(dict(progress="implementing",message="Begin"),offline,offline,dict(message="Same"),dict(progress="handed off",message="Finish"))
+    advance("Ready to land")
+    assert result(4)["digest"]==result(1)["digest"] and result(4)["next"]=="continue", result(4)
+    shutil.rmtree(task)
+    task.mkdir()
+    for n in range(1,22):
+        (task/f"{n:03}").mkdir()
+        (task/f"{n:03}.result.json").write_text(json.dumps(dict(thread="thread-test",failure="network",
+            next="wait",reason="network",retryAtMS=1,**{"class":"transient"})))
+    scenario(offline)
+    board_state["status"]="Working"
+    until(lambda: (once(), (task/"022.result.json").exists())[1])
+    assert result(22)["class"]=="transient" and result(22)["next"]=="wait", result(22)
+
+def case_2406():
+    configure(limits=dict(retryMS=2000))
+    scenario(dict(code=1))
+    for i in range(1,4):
+        until(lambda: (once(), (task/f"{i:03}.result.json").exists())[1],20)
+        r=result(i)
+        assert r["class"]=="failure"
+        if i<3:
+            delay=r["retryAtMS"]-time.time()*1000
+            assert 2000*i-1500 < delay <= 2000*i
+            once()
+            assert not (task/f"{i+1:03}").exists()
+        else:
+            assert r["retryAtMS"]==0 and r["next"]=="Needs you"
+
+    decision("answer","retry")
+    scenario({}, {}, {}, dict(code=1),dict(code=1,error="ECONNREFUSED"),dict(code=1),dict(code=1,error="ECONNREFUSED"),dict(code=1))
+    configure(limits=dict(retryMS=1,transientMS=1))
+    until(lambda: (once(), (task/"008.result.json").exists())[1],30)
+    assert result(8)["next"]=="Needs you" and result(8)["retryAtMS"]==0
+
+def case_2407():
+    import fcntl
+    claude_config(harness="Claude",limits=dict(silenceMS=600,retryMS=1))
+    scenario(dict(beats=16,delay=60,child=True),dict(progress="handed off",message="Finish"))
+    poll=subprocess.Popen(cmd("up","--poll-ms","50"),env=dict(env,EV_ORCHESTRATOR_STOP_AFTER="silence"),stdout=subprocess.DEVNULL)
+    children.append(poll)
+    until((task/"001.heavy.lock").exists)
+    time.sleep(1)
+    assert not (task/"001.silence").exists()
+    with (task/"001.heavy.lock").open("rb") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        time.sleep(2)
+        assert not (task/"001.silence").exists()
+    board_state["delay"]=2.2
+    assert poll.wait(10)==79
+    board_state.pop("delay")
+    assert (task/"001.silence").exists()
+    advance("Ready to land")
+    check_claude_launch(0)
+    check_claude_launch(1)
+    assert result(1)["state"]=="Stopped" and result(1)["class"]=="failure"
+    pid=int((base/"child").read_text())
+    def gone():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+    until(gone)
+
+def lost_answer(harness):
+    board_state.update(status="Queued",harness=harness)
+    lost=dict(thread=False,code=1)
+    if harness=="Claude":
+        lost["events"]=[dict(type="result",subtype="error_during_execution",is_error=True,
+                             errors=["No conversation found with session ID: thread-test"])]
+    else:
+        lost["stderr"]="Error: thread/resume: thread/resume failed: no rollout found for thread id thread-test"
+    scenario(dict(progress="blocked",message="Ask"),lost,dict(id="fresh",progress="blocked",message="Resume"),
+             dict(id="fresh",progress="handed off",message="Finish"))
+    advance("Needs you")
+    words="--keep this\nword for word\n"
+    decision("answer",words)
+    advance("Ready to land")
+    args=[json.loads((base/f"agent-{i}.json").read_text())[0] for i in range(4)]
+    assert result(2)["class"]=="lost" and args[2][-1]==args[0][-1]
+    assert "--resume" not in args[2] and "resume" not in args[2]
+    assert args[3][-3:]==["fresh","--",words] and (base/"counter").read_text()=="4"
+
+def case_2408():
+    claude_config(harness="Claude")
+    lost_answer("Claude")
+
+    # A restored kickoff still owes the earlier answer when it needs another decision.
+    (task/"004.delivery").write_text("pending\nolder words")
+    decision("answer","new words")
+    once()
+    assert (task/"005.prompt").read_text()=="older words\n\nnew words"
+    assert (task/"005.delivery").read_text()=="sent\nolder words\n\nnew words"
+
+def case_2415():
+    configure(limits=dict(silenceMS=500))
+    scenario(dict(progress="blocked",message="Ask"),dict(delay=60))
+    advance("Needs you")
+    board_state["retry"]=7200
+    responses.append((429,{}))
+    once(expected=1)
+    assert 3590 < (int((data/"github.retry").read_text())/1000-time.time()) <= 3600
+    requests=len(queries)
+    decision("answer","carry on")
+    poll=subprocess.Popen(cmd("up","--poll-ms","50"),env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    children.append(poll)
+    until((task/"002.result.json").exists)
+    assert (task/"002.prompt").read_text()=="carry on" and (task/"002.silence").exists()
+    assert len(queries)==requests
+
 cases = {
-    **{k[5:]:v for k,v in globals().items() if k.startswith("case_23")},
+    **{k[5:]:v for k,v in globals().items() if k.startswith(("case_23","case_24"))},
     "recovery": recovery,
     "lock_holder": lock_holder,
     "slot": slot,

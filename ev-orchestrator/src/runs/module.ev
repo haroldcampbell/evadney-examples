@@ -90,39 +90,132 @@ fn Folder(task text, number i64) -> text {
 	return path.Join(task, digits)
 }
 
-fn Launch(grant authority.Capability, config settings.Config, directory text, folder text, thread text, prompt text) -> text {
+fn quoted(value text) -> text {
+	let encoded, status = json.Emit(String(value), json.DefaultLimits())
+	return encoded
+}
+
+fn claudeArgs(config settings.Config, root text, data text, session text, thread text, prompt text) -> [] text {
+	var denied = quoted(data)
+	let repos = settings.Repositories()
+	let parents = [] text { root, session}
+	for var p = 0; p < len(parents); p ++ {
+		for var i = 0; i < len(repos); i ++ { denied += "," + quoted(path.Join(parents[p], repos[i] + "/.git"))}
+	}
+	denied += "," + quoted(session + "/.claude") + ",\"/private/tmp/claude\",\"/private/tmp/claude-*/-*\",\"/private/tmp/claude-*/-*/**\",\"/private/tmp/claude-*/s\",\"/private/tmp/claude-*/s/**\""
+	let permissions = "{\"defaultMode\":\"dontAsk\",\"allow\":[" + quoted("Edit(/" + session + "/**)") + ",\"Bash\"],\"deny\":[" + quoted("Edit(/" + session + "/*/.git)") + "," + quoted("Edit(/" + session + "/.claude/**)") + "," + quoted("Edit(/" + data + "/**)") + "]}"
+	let sandbox = "{\"enabled\":true,\"failIfUnavailable\":true,\"autoAllowBashIfSandboxed\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"denyWrite\":[" + denied + "]},\"network\":{\"allowLocalBinding\":true,\"strictAllowlist\":true,\"allowedDomains\":[]}}"
+	let policy = "{\"attribution\":false,\"disableAllHooks\":true,\"autoMemoryEnabled\":false,\"permissions\":" + permissions + ",\"sandbox\":" + sandbox + "}"
+	var args = [] text { "-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "", "--settings", policy, "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Bash,Read,Edit,Write,Glob,Grep", "--model", config.Claude.Model, "--effort", config.Claude.Effort}
+	if thread != "" { args = append(args, "--resume"); args = append(args, thread)}
+	args = append(args, "--")
+	return append(args, prompt)
+}
+
+fn Launch(grant authority.Capability, config settings.Config, harness text, root text, data text, directory text, folder text, thread text, prompt text) -> text {
 	if len(prompt) > 49152 { return "prompt exceeds 48 KiB"}
 	let problem = PrivateDir(path.Dir(folder))
 	if problem != "" { return problem}
 	if fs.Publish(folder + ".prompt", [] byte(prompt), true) != fs.Status.Ok{ return "could not write prompt"}
 	Boundary("prompt")
-	let started = process.Launch(grant, process.Job{ Folder: folder, Executable: config.Codex, Directory: directory, Args: Arguments(config, directory, thread, prompt), Environment: AgentEnv(config, directory), LimitMS: 7200000, OutputBytes: 104857600})
-	if started != process.JobStart.Started{ return "could not launch Codex"}
+	// Part 2's heavy command holds this per-run lock while queued or working.
+	let heavy, locked = fs.TryLock(folder + ".heavy.lock")
+	if locked != fs.Status.Ok{ return "could not prepare heavy-work lock"}
+	fs.Unlock(heavy)
+	var args = Arguments(config, directory, thread, prompt)
+	var env = AgentEnv(config, directory)
+	var exe = config.Codex
+	if harness == "Claude" {
+		exe = config.Claude.Executable
+		args = claudeArgs(config, root, data, directory, thread, prompt)
+		let scratch = path.Join(directory, "scratch")
+		let escaped, status = text.Replace(scratch, "'", "'\"'\"'", 65536)
+		if status != text.EditStatus.Ok || fs.Publish(folder + ".env", [] byte("export TMPDIR='" + escaped + "'\n"), true) != fs.Status.Ok{ return "could not write Claude environment file"}
+		env = append(env, "CLAUDE_ENV_FILE=" + folder + ".env")
+		env = append(env, "CLAUDE_CODE_TMPDIR=" + scratch)
+		env = append(env, "DISABLE_AUTOUPDATER=1")
+	}
+	let started = process.Launch(grant, process.Job{ Folder: folder, Executable: exe, Directory: directory, Args: args, Environment: env, LimitMS: config.RunMS, OutputBytes: config.OutputBytes})
+	if started != process.JobStart.Started{ return "could not launch " + harness}
+
 	Boundary("launch")
 	return ""
 }
 
-fn eventField(line text, kind text, field text) -> (text, bool) {
-	let event, parsed = json.Parse(line, json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 32})
-	if parsed != json.Status.Ok{ return "", false}
-	let name, found = json.Field(event, "type")
-	if found != json.Status.Ok || name.Scalar != kind { return "", false}
-	let value, present = json.Field(event, field)
-	if present != json.Status.Ok || value.Kind != json.Kind.String{ return "", true}
-	return value.Scalar, true
+type Outcome struct {
+	Category text
+	Thread text
+	Class text
+	Detail text
+	ResetMS i64
+	Result bool
+	Error bool
+}
+
+fn field(v json.Value, name text) -> json.Value{
+	let value, status = json.Field(v, name)
+	return value
+}
+
+fn codexClass(message text) -> text {
+	if text.Contains(message, "no rollout found for thread id") { return "lost"}
+	let refused = [] text { "exceeded retry limit, last status: 401", "Please log out and sign in again", "Quota exceeded", "out of credits", "model is not supported", "401 Unauthorized", "authentication failed", "billing_error"}
+	for var i = 0; i < len(refused); i ++ { if text.Contains(message, refused[i]) { return "refused"}}
+	let transient = [] text { "stream disconnected before completion: ", "error sending request", "exceeded retry limit, last status: ", "Connection failed: ", "Selected model is at capacity", "We're currently experiencing high demand", "You've hit your usage limit", "Reconnecting... waiting for network", "ECONNREFUSED", "overloaded"}
+	for var i = 0; i < len(transient); i ++ { if text.Contains(message, transient[i]) { return "transient"}}
+	return "failure"
+}
+
+fn consume(line text, harness text, o mut Outcome) {
+	let event, status = json.Parse(line, json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 32})
+	if status != json.Status.Ok{ return}
+	let kind = field(event, "type").Scalar
+	if harness == "Codex" {
+		if kind == "thread.started" && o.Thread == "" { o.Thread = field(event, "thread_id").Scalar}
+		if text.HasPrefix(kind, "item.") || kind == "turn.completed" || kind == "turn.started" { o.Class = ""; o.Detail = ""}
+		if kind == "error" || kind == "turn.failed" {
+			var source = event
+			if kind == "turn.failed" { source = field(event, "error")}
+			o.Detail = field(source, "message").Scalar
+			o.Class = codexClass(o.Detail)
+		}
+		return
+	}
+	if kind == "system" && field(event, "subtype").Scalar == "init" && o.Thread == "" { o.Thread = field(event, "session_id").Scalar}
+	if kind == "rate_limit_event" {
+		let info = field(event, "rate_limit_info")
+		let reset, ok = json.I64(field(info, "resetsAt"))
+		if ok == json.Status.Ok && reset > 0 && reset < 100000000000 { o.ResetMS = reset * 1000}
+	}
+	if kind == "assistant" { o.Category = field(event, "error").Scalar}
+	if kind == "result" {
+		o.Detail = o.Category
+		o.Class = "failure"
+		if o.Category == "model_not_found" || o.Category == "authentication_failed" || o.Category == "oauth_org_not_allowed" || o.Category == "account_on_hold" || o.Category == "billing_error" { o.Class = "refused"}
+		if o.Category == "server_error" || o.Category == "overloaded" || o.Category == "rate_limit" { o.Class = "transient"}
+		let err = field(event, "is_error")
+		o.Result = err.Kind == json.Kind.Boolean
+		o.Error = err.Truth
+		let errors = field(event, "errors")
+		if o.Error && field(event, "subtype").Scalar == "error_during_execution" {
+			for var i = 0; i < len(errors.Values); i ++ {
+				if text.HasPrefix(errors.Values[i].Scalar, "No conversation found with session ID:") { o.Class = "lost"; o.Detail = errors.Values[i].Scalar}
+			}
+		}
+	}
 }
 
 // stdout can be 100 MiB. Preserve lines across reads and discard an oversized
 // event through its newline so its suffix cannot become an event.
-fn findEvent(folder text, kind text, field text, first bool) -> text {
+fn Events(folder text, harness text) -> Outcome{
 	let file = path.Join(folder, "stdout")
 	var offset i64 = 0
 	var pending = ""
 	var skipping = false
-	var result = ""
+	var result = Outcome{}
 	for {
 		let bytes, read = fs.ReadRange(file, offset, 65536)
-		if read != fs.ReadStatus.Ok{ return ""}
+		if read != fs.ReadStatus.Ok{ return Outcome{}}
 		if len(bytes) == 0 { break}
 		offset += len(bytes)
 		let chunk = text(bytes)
@@ -136,8 +229,7 @@ fn findEvent(folder text, kind text, field text, first bool) -> text {
 			pos += take
 			if end >= 0 {
 				if ! skipping {
-					let value, match = eventField(pending, kind, field)
-					if match { result = value; if first { return result}}
+					consume(pending, harness, mut result)
 				}
 				pending = ""
 				skipping = false
@@ -146,16 +238,10 @@ fn findEvent(folder text, kind text, field text, first bool) -> text {
 		}
 	}
 	if ! skipping && pending != "" {
-		let value, match = eventField(pending, kind, field)
-		if match { return value}
+		consume(pending, harness, mut result)
 	}
+	if text.HasPrefix(result.Thread, "-") || len(result.Thread) > 256 || text.Contains(result.Thread, "\n") { result.Thread = ""}
 	return result
-}
-
-fn Thread(folder text) -> text {
-	let id = findEvent(folder, "thread.started", "thread_id", true)
-	if text.HasPrefix(id, "-") || len(id) > 256 || text.Contains(id, "\n") { return ""}
-	return id
 }
 
 fn Digest(file text) -> text {
@@ -189,18 +275,55 @@ fn tail(file text) -> text {
 	return text(bytes)
 }
 
-fn Failure(folder text, report process.JobReport, thread text) -> text {
-	if report.State == process.JobState.Exited && report.ExitCode == 0 && thread != "" { return ""}
-	var detail = text.Trim(tail(path.Join(folder, "stderr")))
-	let message = findEvent(folder, "error", "message", false)
-	if message != "" { detail = message}
-	if thread == "" && detail == "" { detail = "missing thread.started"}
+// Codex renders a same-day reset in the machine's local time. Let Darwin
+// resolve the timezone and the next calendar day across a DST boundary.
+fn usageReset(grant authority.Capability, message text) -> i64 {
+	let marker = "try again at "
+	let start = text.Index(message, marker)
+	if start < 0 { return 0}
+	var clock = text.Trim(message[start + len(marker):])
+	if text.HasSuffix(clock, ".") { clock = clock[: len(clock) - 1]}
+	if len(clock) > 8 || len(clock) < 4 { return 0}
+	var format = "%H:%M:%S"
+	if text.HasSuffix(clock, " AM") || text.HasSuffix(clock, " PM") {
+		format = "%I:%M:%S %p"
+		clock = clock[: len(clock) - 3] + ":00" + clock[len(clock) - 3:]
+	} else { clock += ":00"}
+	for var day = 0; day < 2; day ++ {
+		var args = [] text { "-j"}
+		if day == 1 { args = append(args, "-v+1d")}
+		args = append(args, "-f"); args = append(args, format); args = append(args, clock); args = append(args, "+%s")
+		let r = process.Run(grant, process.Request{ Executable: "/bin/date", Directory: "/", Args: args, Environment: [] text { "LC_ALL=C"}, TimeoutMS: 1000, Stdout: process.StreamMode.Capture, StdoutBytes: 64, Stderr: process.StreamMode.Capture, StderrBytes: 256})
+		if r.Outcome != process.Outcome.Exited || r.ExitCode != 0 || len(r.Stderr) > 0 { return 0}
+		let seconds, status = text.ParseI64(text.Trim(text(r.Stdout)))
+		if status != text.ParseI64Status.Ok{ return 0}
+		if seconds * 1000 > time.NowMS() { return seconds * 1000}
+	}
+	return 0
+}
+
+fn Finish(grant authority.Capability, folder text, harness text, report process.JobReport) -> Outcome{
+	var o = Events(folder, harness)
+	if report.State == process.JobState.Exited && report.ExitCode == 0 && o.Thread != "" && (harness == "Codex" || (o.Result && ! o.Error)) {
+		o.Class = ""; o.Detail = ""; return o
+	}
+	let network = harness == "Codex" && o.Class == "transient" && text.Contains(o.Detail, "Reconnecting... waiting for network")
+	if o.Detail == "" {
+		o.Detail = text.Trim(tail(path.Join(folder, "stderr")))
+		if harness == "Codex" { o.Class = codexClass(o.Detail)}
+	}
+	if o.Class == "" || (report.State != process.JobState.Exited && !(network && report.State == process.JobState.TimedOut)) { o.Class = "failure"}
+	if harness == "Codex" && o.Class == "transient" && text.Contains(o.Detail, "You've hit your usage limit") { o.ResetMS = usageReset(grant, o.Detail)}
+	if harness == "Claude" && o.Detail != "rate_limit" { o.ResetMS = 0}
+	let marker, found = fs.Metadata(folder + ".silence")
+	if found == fs.Status.Ok{ if network { o.Class = "transient"} else { o.Detail = "no output"; o.Class = "failure"}} else if report.State == process.JobState.Stopped{ o.Class = "stopped"}
+	if o.Detail == "" && o.Thread == "" { o.Detail = "missing session id"}
 	let prefix = StateName(report.State) + $" (exit ${report.ExitCode}): "
-	detail = render.Terminal(detail)
-	let limit = 400 - len(prefix)
-	if len(detail) > limit { detail = detail[len(detail) - limit:]}
-	for len(detail) > 0 && ! text.ValidUTF8(detail) { detail = detail[1:]}
-	return prefix + detail
+	o.Detail = render.Terminal(o.Detail)
+	if len(o.Detail) > 400 - len(prefix) { o.Detail = o.Detail[len(o.Detail) - 400 + len(prefix):]}
+	for len(o.Detail) > 0 && ! text.ValidUTF8(o.Detail) { o.Detail = o.Detail[1:]}
+	o.Detail = prefix + o.Detail
+	return o
 }
 
 fn ResultLimits() -> json.Limits{
@@ -209,10 +332,10 @@ fn ResultLimits() -> json.Limits{
 
 fn String(value text) -> json.Value{ return json.Value{ Kind: json.Kind.String, Scalar: value}}
 
-fn PublishResult(folder text, report process.JobReport, thread text, failure text, refused text, digest text, next text, reason text, commits json.Value, spec json.Value) -> text {
+fn PublishResult(folder text, report process.JobReport, thread text, class text, retry i64, failure text, refused text, digest text, next text, reason text, commits json.Value, spec json.Value) -> text {
 	let result = json.Value{ Kind: json.Kind.Object,
-		Names: [] text { "state", "exitCode", "thread", "failure", "refused", "digest", "next", "reason", "commits", "spec"},
-		Values: [] json.Value{ String(StateName(report.State)), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI32(report.ExitCode)},
+		Names: [] text { "class", "retryAtMS", "state", "exitCode", "thread", "failure", "refused", "digest", "next", "reason", "commits", "spec"},
+		Values: [] json.Value{ String(class), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(retry)}, String(StateName(report.State)), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI32(report.ExitCode)},
 			String(thread), String(failure), String(refused), String(digest), String(next), String(reason), commits, spec}}
 	let encoded, status = json.Emit(result, ResultLimits())
 	if status != json.Status.Ok{ return "could not encode run result within 1 MiB"}

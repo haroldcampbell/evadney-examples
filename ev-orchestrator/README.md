@@ -1,6 +1,6 @@
 # ev-orchestrator
 
-Move an issue to **Queued** on your private GitHub project. `up` checks the board every 30 seconds. It starts one Codex agent at a time. It checks the issue’s repository, author and last editor again before launch, and says when it ignores an issue.
+Move an issue to **Queued** on your private GitHub project. `up` checks the board every 30 seconds. It starts one agent at a time, using Codex or Claude Code. It checks the issue’s repository, author and last editor again before launch, and says when it ignores an issue.
 
 The agent works in `worktrees/iN`, where N is the issue number. It leaves progress in `evadney-proj/.agents/tasks/iN-progress.md` and commit messages in `commits/REPOSITORY.txt`. After each run, `up` checks the three repositories, commits changes with messages, and records the outcome. It resumes the session until the task needs you or is ready to land. Moving a card back to Queued asks the agent to continue. Landing is manual.
 
@@ -8,7 +8,9 @@ The agent works in `worktrees/iN`, where N is the issue number. It leaves progre
 
 Use a toolchain release that includes M91. Set up the three main repositories and the pinned release used by `wt.sh new`. Commit `.agents/orchestrator.json` and `.agents/guides/issue-kickoff.md` on the project’s `main` branch. Set the private board, repository, allowed accounts, executable paths, Codex version, model and effort there. The board needs Backlog, Queued, Working, Needs you, Ready to land and Landed.
 
-Sign in with `gh` and Codex. Grant GitHub project access once.
+Codex is the default. To enable Claude Code, add a `claude` object with the same four keys as `codex` (`executable`, `checkedVersion`, `model`, `effort`). The Claude Code version used to specify the launch settings is `2.1.345`. Set `harness` to `"Claude"` to make it the default. A board single-select field named **Harness** can select **Codex** or **Claude** for an individual issue. The first run fixes the task’s harness for subsequent runs.
+
+Sign in with `gh` and each configured harness. Grant GitHub project access once.
 
 ```sh
 gh auth refresh -s project
@@ -24,9 +26,17 @@ ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb up
 
 Repeat the sandbox check for each Codex version. It tries each way out without the sandbox, then inside it: writing outside the session folder, moving another branch, approving on a throwaway panel, reading the keychain, the GitHub sign-in and another process, and starting a program outside. It adds a dummy keychain item, a launchctl job and a windowless app, and removes them. It exits 1 if a way out that must be blocked is open. Run it from a terminal, not from an agent.
 
-An agent can read the arguments and environment of your other programs, and it has network access. Don't export keys in a terminal while agents run.
+A Codex agent can read the arguments and environment of your other programs, and it has network access. Don't export keys in a terminal while agents run.
 
 Control-C stops polling. Agents keep running. Restart `up` to collect their results. To stop an agent, move its card to Backlog while `up` is running. Its worktree stays in place.
+
+## Run failures
+
+A crash, a two-hour timeout, 100 MiB of output or 15 minutes of silence counts as an ordinary failure. The first two failures retry after 10 and 20 seconds. The third needs you. Usage limits, overload and lost network connections use the reported reset time when available, otherwise a five-minute wait that doubles to an hour. Each failure class keeps its own count until a successful run or a maintainer decision. The 20-run limit also applies while retrying. Sign-in, billing and model refusals need you immediately. Answering starts the counts again.
+
+A lost session gets a fresh kickoff from the original prompt. If a resume failed to deliver your answer, the next turn in the new session receives your original words. During a GitHub rate limit, local answers and silence checks continue. Each GitHub cooldown is capped at one hour. The data folder stores the GitHub deadline in `github.retry` and each run’s failure class and Unix-millisecond retry deadline in `NNN.result.json`.
+
+For stand-in testing, `limits` accepts positive integers for `runMS`, `outputBytes`, `silenceMS`, `retryMS` and `transientMS`. The last two set the initial backoffs. The optional integer settings `agents` (1–7) and `memoryGB` (default 4) are reserved for scheduling in part 2.
 
 ## Approve, answer and stop
 

@@ -1,7 +1,7 @@
 module board
 use settings
 use std.authority
-use std.cli
+use std.fs
 use std.http
 use std.json
 use std.process
@@ -9,11 +9,13 @@ use std.text
 use std.time
 
 type Client struct {
+	LimitFile text
 	Config settings.Config
 	Exec authority.Capability
 	Network authority.Capability
 }
 type Card struct {
+	Harness text
 	ID text
 	IssueID text
 	Number i64
@@ -58,11 +60,15 @@ fn token(c Client) -> (text, text) {
 	return secret, ""
 }
 
-fn request(c Client, query text, variables text) -> (json.Value, text) {
-	return send(c, query, variables, true)
+fn Limited(c Client) -> bool {
+	let date, read = fs.ReadText(c.LimitFile, 32)
+	if read != fs.ReadStatus.Ok{ return false}
+	let until, parsed = text.ParseI64(date)
+	return parsed == text.ParseI64Status.Ok && until > time.NowMS()
 }
 
-fn send(c Client, query text, variables text, wait bool) -> (json.Value, text) {
+fn request(c Client, query text, variables text) -> (json.Value, text) {
+	if Limited(c) { return json.Value{}, "GitHub rate limit"}
 	let body = "{\"query\":" + quoted(query) + ",\"variables\":" + variables + "}"
 	for var attempt = 0; attempt < 2; attempt ++ {
 		let credential, problem = token(c)
@@ -82,12 +88,11 @@ fn send(c Client, query text, variables text, wait bool) -> (json.Value, text) {
 				let n, parsed = text.ParseI64(reset)
 				if parsed == text.ParseI64Status.Ok{ seconds = n - time.NowMS() / 1000 + 1}
 			}
-			// GitHub's limits reset within an hour.
+			if response.Status == 429 && seconds <= 0 { seconds = 60}
 			if seconds > 3600 { seconds = 3600}
 			if seconds > 0 {
-				if ! wait { return json.Value{ Kind: json.Kind.Invalid}, "comment deferred by GitHub rate limit"}
-				cli.Err($"GitHub rate limit: waiting ${seconds} seconds. Agents keep running.\n")
-				time.SleepMS(seconds * 1000)
+				if fs.Publish(c.LimitFile, [] byte(text.FormatI64(time.NowMS() + seconds * 1000)), true) != fs.Status.Ok{ return json.Value{}, "could not save GitHub limit"}
+				return json.Value{}, $"GitHub rate limit: waiting ${seconds} seconds"
 			}
 		}
 		if response.Status != 200 { return json.Value{ Kind: json.Kind.Invalid}, $"GitHub returned HTTP ${response.Status}"}
@@ -102,7 +107,7 @@ fn send(c Client, query text, variables text, wait bool) -> (json.Value, text) {
 }
 
 fn pageQuery() -> text {
-	return "query($owner:String!,$number:Int!,$after:String){user(login:$owner){projectV2(number:$number){id public closed field(name:\"Status\"){... on ProjectV2SingleSelectField{id options{id name}}} items(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title state author{login} repository{nameWithOwner}}}}}}}}"
+	return "query($owner:String!,$number:Int!,$after:String){user(login:$owner){projectV2(number:$number){id public closed field(name:\"Status\"){... on ProjectV2SingleSelectField{id options{id name}}} items(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived harness:fieldValueByName(name:\"Harness\"){... on ProjectV2ItemFieldSingleSelectValue{name}} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title state author{login} repository{nameWithOwner}}}}}}}}"
 }
 
 fn schema(project json.Value, snapshot mut Snapshot) -> text {
@@ -148,7 +153,7 @@ fn parseCard(node json.Value, repository text) -> (Card, text) {
 	if parsed != json.Status.Ok || number <= 0 || (state != "OPEN" && state != "CLOSED") || stringField(content, "id") == "" || (status.Kind != json.Kind.Null && stringField(status, "name") == "") {
 		return Card{}, "incomplete board issue"
 	}
-	return Card{ ID: stringField(node, "id"), IssueID: stringField(content, "id"), Number: number, Open: state == "OPEN", Status: stringField(status, "name"), Title: stringField(content, "title"), Author: stringField(member(content, "author"), "login")}, ""
+	return Card{ Harness: stringField(member(node, "harness"), "name"), ID: stringField(node, "id"), IssueID: stringField(content, "id"), Number: number, Open: state == "OPEN", Status: stringField(status, "name"), Title: stringField(content, "title"), Author: stringField(member(content, "author"), "login")}, ""
 }
 
 fn Read(c Client) -> (Snapshot, text) {
@@ -190,7 +195,7 @@ fn Read(c Client) -> (Snapshot, text) {
 }
 
 fn Refresh(c Client, old Card, project text) -> (Card, text) {
-	let query = "query($id:ID!){node(id:$id){... on ProjectV2Item{id isArchived project{id} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title body state lastEditedAt author{login} editor{login} repository{nameWithOwner}}}}}}"
+	let query = "query($id:ID!){node(id:$id){... on ProjectV2Item{id isArchived project{id} harness:fieldValueByName(name:\"Harness\"){... on ProjectV2ItemFieldSingleSelectValue{name}} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title body state lastEditedAt author{login} editor{login} repository{nameWithOwner}}}}}}"
 	let data, problem = request(c, query, "{\"id\":" + quoted(old.ID) + "}")
 	if problem != "" { return Card{}, problem}
 	let node = member(data, "node")
@@ -230,7 +235,7 @@ fn Move(c Client, snapshot Snapshot, card Card, status text) -> text {
 // the local receipt reaching disk.
 fn Comment(c Client, card Card, marker text, body text) -> text {
 	let vars = "{\"id\":" + quoted(card.IssueID) + "}"
-	let recent, bad = send(c, "query($id:ID!){node(id:$id){... on Issue{comments(last:100){nodes{body author{login} viewerDidAuthor}}}}}", vars, false)
+	let recent, bad = request(c, "query($id:ID!){node(id:$id){... on Issue{comments(last:100){nodes{body author{login} viewerDidAuthor}}}}}", vars)
 	if bad != "" { return bad}
 	let nodes = member(member(member(recent, "node"), "comments"), "nodes")
 	if nodes.Kind != json.Kind.Array{ return "could not check recent issue comments"}
@@ -238,7 +243,7 @@ fn Comment(c Client, card Card, marker text, body text) -> text {
 		if member(nodes.Values[i], "viewerDidAuthor").Truth && text.Contains(stringField(nodes.Values[i], "body"), marker) { return ""}
 	}
 	let query = "mutation($id:ID!,$body:String!){addComment(input:{subjectId:$id,body:$body}){commentEdge{node{id}}}}"
-	let reply, problem = send(c, query, "{\"id\":" + quoted(card.IssueID) + ",\"body\":" + quoted(body + "\n\n" + marker) + "}", false)
+	let reply, problem = request(c, query, "{\"id\":" + quoted(card.IssueID) + ",\"body\":" + quoted(body + "\n\n" + marker) + "}")
 	if problem != "" { return problem}
 	if stringField(member(member(member(reply, "addComment"), "commentEdge"), "node"), "id") == "" { return "missing comment confirmation"}
 	return ""

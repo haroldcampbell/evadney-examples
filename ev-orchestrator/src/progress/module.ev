@@ -19,7 +19,7 @@ fn value(line text, prefix text) -> text {
 
 fn isNothing(item text) -> bool {
 	let lower, lowered = text.LowerASCII(item)
-	return lowered && lower == "nothing"
+	return lowered && (lower == "nothing" || lower == "none" || lower == "none." || lower == "nothing.")
 }
 
 // question joins the items under the heading. A line without a dash

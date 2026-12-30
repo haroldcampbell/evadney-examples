@@ -196,14 +196,14 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 						}
 					}
 					let state, exists = json.Field(result, "state")
-					if exists == json.Status.Ok && state.Scalar == "Stopped" && decisions.StringField(result, "reason") != "You stopped it" { if item.OpenQuestion{ report.NeedsYou = append(report.NeedsYou, item)}; continue}
+					if exists == json.Status.Ok && state.Scalar == "Stopped" && decisions.StringField(result, "class") != "failure" && decisions.StringField(result, "reason") != "You stopped it" { if item.OpenQuestion{ report.NeedsYou = append(report.NeedsYou, item)}; continue}
 					item.Reason = failure.Scalar
 					let next, knownNext = json.Field(result, "next")
 					let reason, why = json.Field(result, "reason")
 					if knownNext == json.Status.Ok && why == json.Status.Ok{
 						if next.Scalar == "Ready to land" && ! taskLanded(item, landed) { item.Reason = reason.Scalar; report.ReadyToLand = append(report.ReadyToLand, item); continue}
 						if next.Scalar == "Needs you" { item.Reason = reason.Scalar; report.NeedsYou = append(report.NeedsYou, item); continue}
-						if next.Scalar == "continue" { item.Reason = reason.Scalar; report.Working = append(report.Working, item); continue}
+						if next.Scalar == "wait" || next.Scalar == "continue" { item.Reason = reason.Scalar; report.Working = append(report.Working, item); continue}
 					}
 				}
 				if item.Reason != "" { report.NeedsYou = append(report.NeedsYou, item); continue}

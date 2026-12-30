@@ -71,3 +71,13 @@ fn TestV2C2311() { integration("2311")}
 fn TestV2C2312() { integration("2312")}
 fn TestV2C2313() { integration("2313")}
 fn TestV2C2314() { integration("2314")}
+
+fn TestV2C2401() { integration("2401")}
+fn TestV2C2402() { integration("2402")}
+fn TestV2C2404() { integration("2404")}
+fn TestV2C2405() { integration("2405")}
+fn TestV2C2405NetworkIsFree() { integration("2405_free")}
+fn TestV2C2406() { integration("2406")}
+fn TestV2C2407() { integration("2407")}
+fn TestV2C2408() { integration("2408")}
+fn TestV2C2415() { integration("2415")}

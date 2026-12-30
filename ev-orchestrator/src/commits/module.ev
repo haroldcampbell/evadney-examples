@@ -7,8 +7,6 @@ use std.path
 use std.process
 use std.text
 
-fn Repositories() -> [] text { return[] text { "evadney-proj", "evadney-lang", "evadney-examples"}}
-
 type Repo struct {
 	Work text
 	Git text

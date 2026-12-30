@@ -7,7 +7,22 @@ use std.path
 use std.process
 use std.text
 
+type HarnessSettings struct {
+	Executable text
+	Version text
+	Model text
+	Effort text
+}
 type Config struct {
+	Claude HarnessSettings
+	Harness text
+	Agents i64
+	MemoryGB i64
+	RunMS i64
+	OutputBytes i64
+	SilenceMS i64
+	RetryMS i64
+	TransientMS i64
 	Owner text
 	Number i64
 	Repository text
@@ -62,10 +77,17 @@ fn strings(value json.Value, prefix text, names[] text) -> text {
 	return ""
 }
 
+fn integer(value json.Value, name text, fallback i64, maximum i64) -> i64 {
+	if ! contains(value.Names, name) { return fallback}
+	let number, status = json.I64(field(value, name))
+	if status != json.Status.Ok || number < 1 || number > maximum { return 0}
+	return number
+}
+
 fn ParseConfig(source text) -> (Config, text) {
 	let value, status = json.Parse(source, json.DefaultLimits())
 	if status != json.Status.Ok{ return Config{}, "invalid orchestrator.json"}
-	var problem = keys(value, "", [] text { "schema", "board", "repository", "authors", "gh", "path", "codex"}, [] text { "api", "security", "keychainService"})
+	var problem = keys(value, "", [] text { "schema", "board", "repository", "authors", "gh", "path", "codex"}, [] text { "api", "security", "keychainService", "claude", "harness", "agents", "memoryGB", "limits"})
 	if problem != "" { return Config{}, problem}
 	let schema, parsed = json.I64(field(value, "schema"))
 	if parsed != json.Status.Ok || schema != 1 { return Config{}, "schema must be 1"}
@@ -88,6 +110,40 @@ fn ParseConfig(source text) -> (Config, text) {
 		Repository: field(value, "repository").Scalar, Gh: field(value, "gh").Scalar, Path: field(value, "path").Scalar,
 		Codex: field(codex, "executable").Scalar, Version: field(codex, "checkedVersion").Scalar,
 		Model: field(codex, "model").Scalar, Effort: field(codex, "effort").Scalar, API: "https://api.github.com/graphql"}
+	config.Harness = "Codex"
+	if contains(value.Names, "harness") {
+		problem = strings(value, "", [] text { "harness"})
+		if problem != "" { return Config{}, problem}
+		config.Harness = field(value, "harness").Scalar
+		if config.Harness == "codex" { config.Harness = "Codex"}; if config.Harness == "claude" { config.Harness = "Claude"}
+	}
+	if contains(value.Names, "claude") {
+		let h = field(value, "claude")
+		problem = keys(h, "claude.", names, [] text {})
+		if problem == "" { problem = strings(h, "claude.", names)}
+		if problem != "" { return Config{}, problem}
+		config.Claude = HarnessSettings{ Executable: field(h, "executable").Scalar, Version: field(h, "checkedVersion").Scalar, Model: field(h, "model").Scalar, Effort: field(h, "effort").Scalar}
+		if ! text.HasPrefix(config.Claude.Executable, "/") { return Config{}, "claude.executable must be absolute"}
+	}
+	config.Agents = integer(value, "agents", 1, 7)
+	config.MemoryGB = integer(value, "memoryGB", 4, 2147483647)
+	if config.Agents < 1 { return Config{}, "invalid agents"}
+	if config.MemoryGB < 1 { return Config{}, "invalid memoryGB"}
+	let limits = field(value, "limits")
+	if contains(value.Names, "limits") {
+		problem = keys(limits, "limits.", [] text {}, [] text { "runMS", "outputBytes", "silenceMS", "retryMS", "transientMS"})
+		if problem != "" { return Config{}, problem}
+	}
+	config.RunMS = integer(limits, "runMS", 7200000, 7200000)
+	config.OutputBytes = integer(limits, "outputBytes", 104857600, 104857600)
+	config.SilenceMS = integer(limits, "silenceMS", 900000, 7200000)
+	config.RetryMS = integer(limits, "retryMS", 10000, 300000)
+	config.TransientMS = integer(limits, "transientMS", 300000, 3600000)
+	if config.RunMS == 0 { return Config{}, "invalid limits.runMS"}
+	if config.OutputBytes == 0 { return Config{}, "invalid limits.outputBytes"}
+	if config.SilenceMS == 0 { return Config{}, "invalid limits.silenceMS"}
+	if config.RetryMS == 0 { return Config{}, "invalid limits.retryMS"}
+	if config.TransientMS == 0 { return Config{}, "invalid limits.transientMS"}
 	config.Security = "/usr/bin/security"
 	config.Service = "ev-orchestrator"
 	if contains(value.Names, "security") { config.Security = field(value, "security").Scalar}
@@ -158,7 +214,7 @@ fn Expand(template text, values map[text] text) -> (text, text) {
 fn Load(grant authority.Capability, root text) -> (Config, text) {
 	// A linked checkout has a writable .git file. Only the main checkout may
 	// supply host commands, configuration and repository administration paths.
-	let repos = [] text { "evadney-proj", "evadney-lang", "evadney-examples"}
+	let repos = Repositories()
 	for var i = 0; i < len(repos); i ++ {
 		let git = path.Join(root, repos[i] + "/.git")
 		let info, found = fs.Metadata(git)
@@ -187,3 +243,5 @@ fn Load(grant authority.Capability, root text) -> (Config, text) {
 	if text.Trim(config.Kickoff) == "" { return Config{}, "empty kickoff guide"}
 	return config, ""
 }
+
+fn Repositories() -> [] text { return[] text { "evadney-proj", "evadney-lang", "evadney-examples"}}

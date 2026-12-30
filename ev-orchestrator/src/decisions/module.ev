@@ -271,7 +271,10 @@ fn RecoverStops(grant authority.Capability, data text) -> text {
 		let result, recorded = fs.Metadata(folder + ".result.json")
 		if recorded != fs.Status.Missing{ continue}
 		let stop, found = fs.Metadata(folder + ".stop.json")
-		if found != fs.Status.Ok{ continue}
+		if found != fs.Status.Ok{
+			let silence, marked = fs.Metadata(folder + ".silence")
+			if marked != fs.Status.Ok{ continue}
+		}
 		let job = process.CheckJob(grant, folder)
 		var problem = ""
 		if job.State == process.JobState.Running{ problem = finishStop(grant, folder)}

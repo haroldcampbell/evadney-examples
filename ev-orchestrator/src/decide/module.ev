@@ -18,6 +18,11 @@ type Facts struct {
 	Changed text
 	SpecProblem text
 	Approved bool
+	// Runs lost to the network, a usage limit or a missing session.
+	Free i64
+	RetryAt i64
+	Now i64
+	Replay text
 	Failure text
 	Progress text
 	StartProblem text
@@ -38,6 +43,12 @@ fn HandedOff(status text) -> bool {
 	return ok && text.HasPrefix(lower, "handed off")
 }
 
+fn Delivery(replay text, decision text) -> text {
+	if replay == "" { return decision}
+	if decision == "" { return replay}
+	return replay + "\n\n" + decision
+}
+
 fn Next(f Facts) -> Action{
 	let withdrawn = !f.Open || (f.Card == "" && ! f.Listed) || f.Card == "Backlog"
 	if f.Live{
@@ -53,13 +64,18 @@ fn Next(f Facts) -> Action{
 		return Action{ Kind: "Backlog"}
 	}
 	if withdrawn || f.Card == "Landed" { return Action{ Kind: "wait"}}
-	if f.Answer != "" { return resume(f, f.Answer)}
-	if f.Approval != "" { return resume(f, f.Approval)}
+	if f.Answer != "" { return resume(f, Delivery(f.Replay, f.Answer))}
+	if f.Approval != "" { return resume(f, Delivery(f.Replay, f.Approval))}
 	if f.Stopped{ return Action{ Kind: "Needs you", Reason: "You stopped it"}}
 	if f.Changed != "" { return Action{ Kind: "Needs you", Reason: f.Changed}}
+	if f.RetryAt > 0 {
+		if(!f.Decided && f.Runs - f.Free >= 20) || f.SinceDecision >= 20 { return Action{ Kind: "Needs you", Reason: "20 runs"}}
+		if f.RetryAt > f.Now{ return Action{ Kind: "wait", Reason: f.Failure}}; return resume(f, "Continue from your progress file.")
+	}
+	if f.Replay != "" && f.Failure == "" { return resume(f, f.Replay)}
 	if f.Card == "Queued" { return resume(f, "Requeued by the maintainer. This is not an approval.")}
 	if f.Failure != "" { return Action{ Kind: "Needs you", Reason: f.Failure}}
-	if(!f.Decided && f.Runs >= 20) || f.SinceDecision >= 20 { return Action{ Kind: "Needs you", Reason: "20 runs"}}
+	if(!f.Decided && f.Runs - f.Free >= 20) || f.SinceDecision >= 20 { return Action{ Kind: "Needs you", Reason: "20 runs"}}
 	if f.Unchanged{ return Action{ Kind: "Needs you", Reason: "progress unchanged for three runs"}}
 	let status, lowered = text.LowerASCII(text.Trim(f.Progress))
 	// This comes after the limits, so an agent that never commits its spec stops.
