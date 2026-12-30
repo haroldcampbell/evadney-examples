@@ -64,10 +64,10 @@ fn key(value json.Value, name text) -> text {
 
 fn readResult(folder text) -> (json.Value, text) {
 	let source, read = fs.ReadText(folder + ".result.json", 1048576)
-	if read == fs.ReadStatus.Missing{ return json.Value{}, ""}
-	if read != fs.ReadStatus.Ok{ return json.Value{}, "unreadable run result"}
+	if read == fs.ReadStatus.Missing{ return json.Value{ Kind: json.Kind.Invalid}, ""}
+	if read != fs.ReadStatus.Ok{ return json.Value{ Kind: json.Kind.Invalid}, "unreadable run result"}
 	let result, parsed = json.Parse(source, runs.ResultLimits())
-	if parsed != json.Status.Ok || result.Kind != json.Kind.Object{ return json.Value{}, "invalid run result"}
+	if parsed != json.Status.Ok || result.Kind != json.Kind.Object{ return json.Value{ Kind: json.Kind.Invalid}, "invalid run result"}
 	return result, ""
 }
 

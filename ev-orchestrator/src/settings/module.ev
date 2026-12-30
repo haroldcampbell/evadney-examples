@@ -46,7 +46,7 @@ fn keys(value json.Value, prefix text, required[] text, optional[] text) -> text
 
 fn field(value json.Value, name text) -> json.Value{
 	let selected, status = json.Field(value, name)
-	if status != json.Status.Ok{ return json.Value{}}
+	if status != json.Status.Ok{ return json.Value{ Kind: json.Kind.Invalid}}
 	return selected
 }
 

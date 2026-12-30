@@ -33,7 +33,7 @@ type Snapshot struct {
 
 fn member(value json.Value, name text) -> json.Value{
 	let v, found = json.Field(value, name)
-	if found != json.Status.Ok{ return json.Value{}}
+	if found != json.Status.Ok{ return json.Value{ Kind: json.Kind.Invalid}}
 	return v
 }
 
