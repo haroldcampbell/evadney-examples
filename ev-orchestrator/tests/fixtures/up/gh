@@ -1,0 +1,8 @@
+#!/usr/bin/python3
+import hashlib
+from pathlib import Path
+import sys
+
+if sys.argv[1:] != ["auth", "token"]:
+    sys.exit(1)
+print(hashlib.sha256(str(Path(__file__).resolve().parent).encode()).hexdigest())

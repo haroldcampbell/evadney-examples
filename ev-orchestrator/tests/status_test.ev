@@ -121,7 +121,7 @@ fn TestV1C03TextSectionsCountsAndFields() {
 	"      Milestone: milestones/land.md\n" +
 	"      Question: nothing\n" +
 	"      Updated: land-time\n\n" +
-	"Working reflects progress files, not whether agent processes are running.\n"
+	"Working includes progress files and runs awaiting a result.\n"
 	require(output.Stdout == expected, output.Stdout)
 }
 

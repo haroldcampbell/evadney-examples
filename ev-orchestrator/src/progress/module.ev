@@ -1,6 +1,16 @@
 module progress
 use model
+use std.fs
 use std.text
+
+fn Read(file text) -> (text, fs.ReadStatus) {
+	let actual, found = fs.ResolvePath(file)
+	if found == fs.Status.Missing{ return "", fs.ReadStatus.Missing}
+	if found == fs.Status.Denied{ return "", fs.ReadStatus.Denied}
+	if found != fs.Status.Ok{ return "", fs.ReadStatus.IOFailure}
+	if actual != file { return "", fs.ReadStatus.NotRegular}
+	return fs.ReadText(file, 262144)
+}
 
 fn value(line text, prefix text) -> text {
 	if ! text.HasPrefix(line, prefix) { return ""}

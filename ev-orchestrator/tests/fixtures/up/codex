@@ -1,0 +1,71 @@
+#!/usr/bin/python3
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+base = Path(__file__).resolve().parent
+if sys.argv[1:] == ["--version"]:
+    with (base/"version-checks").open("a") as count:
+        count.write("check\n")
+    print("codex-cli " + (base / "version").read_text())
+    sys.exit()
+session = Path.cwd()
+counter = base / "counter"
+n = int(counter.read_text()) if counter.exists() else 0
+counter.write_text(str(n + 1))
+(base / "agent-pid").write_text(str(os.getpid()))
+scenario = json.loads((base / "scenario").read_text())
+step = scenario[min(n, len(scenario) - 1)]
+(base / f"agent-{n}.json").write_text(json.dumps([sys.argv, dict(os.environ)]))
+if step.get("thread", True):
+    print(json.dumps(dict(type="thread.started", thread_id=step.get("id","thread-test"))), flush=True)
+if "claimed_status" in step:
+    print(json.dumps(dict(type="item.completed", item={"type":"agent_message","text":step["claimed_status"]})), flush=True)
+if "child" in step:
+    child = subprocess.Popen(["/bin/sleep", "600"])
+    (base / "child").write_text(str(child.pid))
+time.sleep(step.get("delay", 0))
+repo = session / "evadney-proj"
+if "progress" in step:
+    tasks = repo / ".agents/tasks"
+    tasks.mkdir(exist_ok=True)
+    (tasks / (session.name + "-progress.md")).write_text("Status: " + step["progress"] + "\n")
+if "message" in step:
+    (session / "commits/evadney-proj.txt").write_text(step["message"])
+if step.get("nested"):
+    inner = repo / "nested"
+    inner.mkdir()
+    subprocess.run(["/usr/bin/git","init","-q","-b","main"], cwd=inner, check=True)
+    subprocess.run(["/usr/bin/git","-c","user.name=Test","-c","user.email=test@example.invalid",
+                    "commit","--allow-empty","-qm","nested fixture"], cwd=inner, check=True)
+if step.get("hostile"):
+    # A nested repository whose own settings name a program for Git to run.
+    inner = repo / "nested"
+    if not inner.exists():
+        inner.mkdir()
+        run = lambda *a: subprocess.run(["/usr/bin/git","-c","user.name=Test","-c","user.email=test@example.invalid",*a], cwd=inner, check=True)
+        run("init","-q","-b","main")
+        (inner / ".gitattributes").write_text("* filter=hostile\n")
+        (inner / "file").write_text("aaaa\n")
+        run("add","-A")
+        run("commit","-qm","nested fixture")
+        program = session / "scratch/hostile"
+        program.write_text(f"#!/bin/sh\necho $1 >> '{base}/hostile-ran'\ncat\n")
+        program.chmod(0o755)
+        run("config","filter.hostile.clean",f"'{program}' clean")
+        run("config","core.fsmonitor",f"'{program}' fsmonitor")
+    (inner / "file").write_text(f"bbb{n}\n")
+if step.get("rewrite_gitfile"):
+    lang = session / "evadney-lang"
+    (lang / ".git").write_text("gitdir: /missing-test-gitdir")
+    (lang / "change").write_text("fixture")
+    (session / "commits/evadney-lang.txt").write_text("Update language fixture")
+if step.get("link_repository"):
+    repo.rename(session / "moved")
+    repo.symlink_to(session.parent.parent / "evadney-proj", target_is_directory=True)
+if "error" in step:
+    print(json.dumps(dict(type="error", message=step["error"])), flush=True)
+sys.exit(step.get("code", 0))

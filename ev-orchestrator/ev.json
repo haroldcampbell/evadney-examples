@@ -5,5 +5,5 @@
   "source": "src",
   "dependencies": {},
   "apiViews": {},
-  "runtime": {"capabilities": ["network"]}
+  "runtime": {"capabilities": ["network", "process.exec"]}
 }

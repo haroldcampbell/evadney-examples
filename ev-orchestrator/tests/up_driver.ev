@@ -1,0 +1,43 @@
+module main
+use std.authority
+use std.cli
+use std.fs
+use std.path
+use std.process
+use std.trace
+fn stopJobs(grant authority.Capability, workspace text) -> bool {
+	let tasks = path.Join(workspace, "data/tasks")
+	let names, listed = fs.ListDirectory(tasks, 4096)
+	if listed == fs.Status.Missing{ return true}
+	if listed != fs.Status.Ok{ return false}
+	for var i = 0; i < len(names); i ++ {
+		let task = path.Join(tasks, names[i])
+		let entries, found = fs.ListDirectory(task, 4096)
+		if found != fs.Status.Ok{ return false}
+		for var j = 0; j < len(entries); j ++ {
+			let job = path.Join(task, entries[j])
+			let record, exists = fs.Metadata(path.Join(job, "job.json"))
+			if exists != fs.Status.Ok{ continue}
+			let report = process.CheckJob(grant, job)
+			if report.State == process.JobState.Running{
+				let stopped = process.StopJob(grant, job, 8000)
+				if stopped.State == process.JobState.Running || stopped.State == process.JobState.Unknown{ return false}
+			}
+		}
+	}
+	return true
+}
+
+fn main() -> i32 {
+	let args = cli.Args()
+	let grant, ok = authority.Request(trace.SystemScope.ProcessExec)
+	if ! ok { cli.Exit(1); return 1}
+	let result = process.Run(grant, process.Request{ Executable: "/usr/bin/python3", Directory: args[1], Args: [] text { "tool/tests/up_probe.py", args[0], args[1]}, Environment: [] text { "TMPDIR=" + args[1]}, TimeoutMS: 350000, Stdout: process.StreamMode.Capture, Stderr: process.StreamMode.Capture, StdoutBytes: 8192, StderrBytes: 16384})
+	if args[0] != "2204-start" || result.Outcome != process.Outcome.Exited || result.ExitCode != 0 {
+		if ! stopJobs(grant, args[1]) { cli.Err("test job cleanup failed\n"); cli.Exit(1); return 1}
+	}
+	cli.Out(text(result.Stdout))
+	cli.Err(text(result.Stderr))
+	if result.Outcome != process.Outcome.Exited || result.ExitCode != 0 { cli.Exit(1); return 1}
+	return 0
+}

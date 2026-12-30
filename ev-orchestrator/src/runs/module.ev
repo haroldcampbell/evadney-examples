@@ -1,0 +1,189 @@
+module runs
+use progress
+use render
+use settings
+use std.authority
+use std.cli
+use std.fs
+use std.hash
+use std.json
+use std.path
+use std.process
+use std.text
+
+fn Boundary(step text) {
+	let selected, exists = cli.Env("EV_ORCHESTRATOR_STOP_AFTER")
+	if exists && selected == step { cli.Exit(79)}
+}
+
+fn PrivateDir(directory text) -> text {
+	if fs.MakeDirectories(directory) != fs.Status.Ok || fs.SetMode(directory, 448) != fs.Status.Ok{ return "could not create private directory " + directory}
+	return ""
+}
+
+fn AgentEnv(config settings.Config, directory text) -> [] text {
+	var env = [] text { "PATH=" + config.Path, "TMPDIR=" + path.Join(directory, "scratch")}
+	let names = [] text { "HOME", "USER", "LANG"}
+	for var i = 0; i < len(names); i ++ {
+		let value, ok = cli.Env(names[i])
+		if ok { env = append(env, names[i] + "=" + value)}
+	}
+	return env
+}
+
+fn Policy(config settings.Config) -> [] text {
+	return[] text { "model_reasoning_effort=\"" + config.Effort + "\"", "approval_policy=\"never\"", "sandbox_mode=\"workspace-write\"", "sandbox_workspace_write.network_access=true", "sandbox_workspace_write.writable_roots=[]"}
+}
+
+fn Arguments(config settings.Config, directory text, thread text, prompt text) -> [] text {
+	var args = [] text { "exec"}
+	if thread != "" { args = append(args, "resume")}
+	args = append(args, "--json")
+	args = append(args, "--ignore-user-config")
+	args = append(args, "--ignore-rules")
+	args = append(args, "--skip-git-repo-check")
+	args = append(args, "--strict-config")
+	args = append(args, "-m")
+	args = append(args, config.Model)
+	let options = Policy(config)
+	for var i = 0; i < len(options); i ++ { args = append(args, "-c"); args = append(args, options[i])}
+	if thread == "" { args = append(args, "-C"); args = append(args, directory)} else { args = append(args, thread)}
+	return append(args, prompt)
+}
+
+fn Folder(task text, number i64) -> text {
+	var digits = text.FormatI64(number)
+	for len(digits) < 3 { digits = "0" + digits}
+	return path.Join(task, digits)
+}
+
+fn Launch(grant authority.Capability, config settings.Config, directory text, folder text, thread text, prompt text) -> text {
+	if len(prompt) > 49152 { return "prompt exceeds 48 KiB"}
+	let problem = PrivateDir(path.Dir(folder))
+	if problem != "" { return problem}
+	if fs.Publish(folder + ".prompt", [] byte(prompt), true) != fs.Status.Ok{ return "could not write prompt"}
+	Boundary("prompt")
+	let started = process.Launch(grant, process.Job{ Folder: folder, Executable: config.Codex, Directory: directory, Args: Arguments(config, directory, thread, prompt), Environment: AgentEnv(config, directory), LimitMS: 7200000, OutputBytes: 104857600})
+	if started != process.JobStart.Started{ return "could not launch Codex"}
+	Boundary("launch")
+	return ""
+}
+
+fn eventField(line text, kind text, field text) -> (text, bool) {
+	let event, parsed = json.Parse(line, json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 32})
+	if parsed != json.Status.Ok{ return "", false}
+	let name, found = json.Field(event, "type")
+	if found != json.Status.Ok || name.Scalar != kind { return "", false}
+	let value, present = json.Field(event, field)
+	if present != json.Status.Ok || value.Kind != json.Kind.String{ return "", true}
+	return value.Scalar, true
+}
+
+// stdout can be 100 MiB. Preserve lines across reads and discard an oversized
+// event through its newline so its suffix cannot become an event.
+fn findEvent(folder text, kind text, field text, first bool) -> text {
+	let file = path.Join(folder, "stdout")
+	var offset i64 = 0
+	var pending = ""
+	var skipping = false
+	var result = ""
+	for {
+		let bytes, read = fs.ReadRange(file, offset, 65536)
+		if read != fs.ReadStatus.Ok{ return ""}
+		if len(bytes) == 0 { break}
+		offset += len(bytes)
+		let chunk = text(bytes)
+		var pos i64 = 0
+		for pos < len(chunk) {
+			let end, indexed = text.IndexFrom(chunk, "\n", pos)
+			var take = end - pos
+			if take < 0 { take = len(chunk) - pos}
+			if len(pending) + take > 1048576 { skipping = true; pending = ""}
+			if ! skipping { pending += chunk[pos: pos + take]}
+			pos += take
+			if end >= 0 {
+				if ! skipping {
+					let value, match = eventField(pending, kind, field)
+					if match { result = value; if first { return result}}
+				}
+				pending = ""
+				skipping = false
+				pos ++
+			}
+		}
+	}
+	if ! skipping && pending != "" {
+		let value, match = eventField(pending, kind, field)
+		if match { return value}
+	}
+	return result
+}
+
+fn Thread(folder text) -> text {
+	let id = findEvent(folder, "thread.started", "thread_id", true)
+	if text.HasPrefix(id, "-") || len(id) > 256 || text.Contains(id, "\n") { return ""}
+	return id
+}
+
+fn Digest(file text) -> text {
+	let source, read = progress.Read(file)
+	if read != fs.ReadStatus.Ok{ return ""}
+	let digest, hashed = hash.Sum256([] byte(source))
+	if ! hashed { return ""}
+	let hex, ok = hash.LowerHex(digest)
+	if ! ok { return ""}
+	return hex
+}
+
+fn StateName(state process.JobState) -> text {
+	if state == process.JobState.Exited{ return "Exited"}
+	if state == process.JobState.Signaled{ return "Signaled"}
+	if state == process.JobState.TimedOut{ return "TimedOut"}
+	if state == process.JobState.OutputLimit{ return "OutputLimit"}
+	if state == process.JobState.Stopped{ return "Stopped"}
+	if state == process.JobState.Lost{ return "Lost"}
+	if state == process.JobState.Running{ return "Running"}
+	return "Unknown"
+}
+
+fn tail(file text) -> text {
+	let info, found = fs.Metadata(file)
+	if found != fs.Status.Ok{ return ""}
+	var offset = info.Size - 65536
+	if offset < 0 { offset = 0}
+	let bytes, read = fs.ReadRange(file, offset, 65536)
+	if read != fs.ReadStatus.Ok{ return ""}
+	return text(bytes)
+}
+
+fn Failure(folder text, report process.JobReport, thread text) -> text {
+	if report.State == process.JobState.Exited && report.ExitCode == 0 && thread != "" { return ""}
+	var detail = text.Trim(tail(path.Join(folder, "stderr")))
+	let message = findEvent(folder, "error", "message", false)
+	if message != "" { detail = message}
+	if thread == "" && detail == "" { detail = "missing thread.started"}
+	let prefix = StateName(report.State) + $" (exit ${report.ExitCode}): "
+	detail = render.Terminal(detail)
+	let limit = 400 - len(prefix)
+	if len(detail) > limit { detail = detail[len(detail) - limit:]}
+	for len(detail) > 0 && ! text.ValidUTF8(detail) { detail = detail[1:]}
+	return prefix + detail
+}
+
+fn ResultLimits() -> json.Limits{
+	return json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 16}
+}
+
+fn String(value text) -> json.Value{ return json.Value{ Kind: json.Kind.String, Scalar: value}}
+
+fn PublishResult(folder text, report process.JobReport, thread text, failure text, refused text, digest text, next text, reason text, commits json.Value) -> text {
+	let result = json.Value{ Kind: json.Kind.Object,
+		Names: [] text { "state", "exitCode", "thread", "failure", "refused", "digest", "next", "reason", "commits"},
+		Values: [] json.Value{ String(StateName(report.State)), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI32(report.ExitCode)},
+			String(thread), String(failure), String(refused), String(digest), String(next), String(reason), commits}}
+	let encoded, status = json.Emit(result, ResultLimits())
+	if status != json.Status.Ok{ return "could not encode run result within 1 MiB"}
+	if fs.Publish(folder + ".result.json", [] byte(encoded), false) != fs.Status.Ok{ return "could not publish run result"}
+	Boundary("result")
+	return ""
+}

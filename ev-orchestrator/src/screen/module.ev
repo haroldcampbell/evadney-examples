@@ -40,9 +40,9 @@ fn errorJSON(message text) -> text {
 	return output
 }
 
-fn statusHandler(root text, inspect fn(text) -> (model.Report, text)) -> fn(http.Request) -> http.Response{
+fn statusHandler(root text, dataDir text, inspect fn(text, text) -> (model.Report, text)) -> fn(http.Request) -> http.Response{
 	return fn(request http.Request) -> http.Response{
-		let report, failure = inspect(root)
+		let report, failure = inspect(root, dataDir)
 		if failure != "" {
 			return http.Response{ Status: 503, ContentType: "application/json", Headers: commonHeaders(),
 				Body: [] byte(errorJSON(failure))}
@@ -57,8 +57,8 @@ fn statusHandler(root text, inspect fn(text) -> (model.Report, text)) -> fn(http
 	}
 }
 
-fn snapshot(root text, inspect fn(text) -> (model.Report, text)) -> (text, text) {
-	let report, failure = inspect(root)
+fn snapshot(root text, dataDir text, inspect fn(text, text) -> (model.Report, text)) -> (text, text) {
+	let report, failure = inspect(root, dataDir)
 	if failure != "" { return "problem", errorJSON(failure)}
 	let output, emitted = render.JSON(report)
 	if ! emitted { return "problem", `{"error":"status output exceeded its limit"}`}
@@ -69,7 +69,7 @@ fn event(kind text, data text) -> text {
 	return "event: " + kind + "\n" + "data: " + data + "\n\n"
 }
 
-fn streamNext(root text, inspect fn(text) -> (model.Report, text)) -> fn(text) -> http.Part{
+fn streamNext(root text, dataDir text, inspect fn(text, text) -> (model.Report, text)) -> fn(text) -> http.Part{
 	return fn(state text) -> http.Part{
 		let divider i64 = text.Index(state, "\n")
 		var count i64 =-1
@@ -79,7 +79,7 @@ fn streamNext(root text, inspect fn(text) -> (model.Report, text)) -> fn(text) -
 			if valid == text.ParseI64Status.Ok{ count = parsed}
 			previous = state[divider + 1:]
 		}
-		let kind, data = snapshot(root, inspect)
+		let kind, data = snapshot(root, dataDir, inspect)
 		let current text = kind + "\n" + data
 		count ++
 		var body text = ""
@@ -95,10 +95,10 @@ fn streamNext(root text, inspect fn(text) -> (model.Report, text)) -> fn(text) -
 	}
 }
 
-fn eventsHandler(root text, inspect fn(text) -> (model.Report, text)) -> fn(http.Request) -> http.Response{
+fn eventsHandler(root text, dataDir text, inspect fn(text, text) -> (model.Report, text)) -> fn(http.Request) -> http.Response{
 	return fn(request http.Request) -> http.Response{
 		return http.Response{ Status: 200, ContentType: "text/event-stream", Headers: commonHeaders(),
-			Next: streamNext(root, inspect)}
+			Next: streamNext(root, dataDir, inspect)}
 	}
 }
 
@@ -127,18 +127,18 @@ fn checkHost(next fn(http.Request) -> http.Response, port text) -> fn(http.Reque
 	}
 }
 
-fn Serve(root text, port i64, inspect fn(text) -> (model.Report, text)) -> i32 {
+fn Serve(root text, port i64, dataDir text, inspect fn(text, text) -> (model.Report, text)) -> i32 {
 	let network, allowed = authority.Request(trace.SystemScope.Network)
 	if ! allowed {
-		cli.Err("ev-orchestrator: network authority was not granted\n")
+		cli.Err("ev-orchestrator: network authority was not granted. Use ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb serve\n")
 		return 1
 	}
 	let routes, valid = http.Routes(
 	http.Route{ Method: "GET", Pattern: "/", Handle: page},
 	http.Route{ Method: "GET", Pattern: "/app.js", Handle: script},
 	http.Route{ Method: "GET", Pattern: "/app.css", Handle: styles},
-	http.Route{ Method: "GET", Pattern: "/api/status", Handle: statusHandler(root, inspect)},
-	http.Route{ Method: "GET", Pattern: "/events", Handle: eventsHandler(root, inspect)})
+	http.Route{ Method: "GET", Pattern: "/api/status", Handle: statusHandler(root, dataDir, inspect)},
+	http.Route{ Method: "GET", Pattern: "/events", Handle: eventsHandler(root, dataDir, inspect)})
 	if ! valid {
 		cli.Err("ev-orchestrator: route configuration is invalid\n")
 		return 1
@@ -168,7 +168,7 @@ fn Page() -> text {
 <script src="/app.js" defer></script>
 </head>
 <body>
-<header><div><h1>Ev Orchestrator</h1><p id="connection">Connecting...</p></div><p class="working-note">Working reflects progress files, not running processes.</p></header>
+<header><div><h1>Ev Orchestrator</h1><p id="connection">Connecting...</p></div><p class="working-note">Working includes progress files and runs awaiting a result.</p></header>
 <p id="live-count" class="sr-only" aria-live="polite"></p>
 <main id="sections" aria-busy="true"></main>
 </body>

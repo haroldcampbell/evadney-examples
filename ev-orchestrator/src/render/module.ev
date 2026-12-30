@@ -78,7 +78,7 @@ fn Text(report model.Report) -> text {
 	result += section("WORKING", report.Working, false) + "\n"
 	result += section("READY TO LAND", report.ReadyToLand, false) + "\n"
 	result += section("LANDED", report.Landed, false) + "\n"
-	result += "Working reflects progress files, not whether agent processes are running.\n"
+	result += "Working includes progress files and runs awaiting a result.\n"
 	return result
 }
 

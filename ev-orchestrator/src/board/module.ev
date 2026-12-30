@@ -1,0 +1,222 @@
+module board
+use settings
+use std.authority
+use std.cli
+use std.http
+use std.json
+use std.process
+use std.text
+use std.time
+
+type Client struct {
+	Config settings.Config
+	Exec authority.Capability
+	Network authority.Capability
+}
+type Card struct {
+	ID text
+	IssueID text
+	Number i64
+	Status text
+	Title text
+	Body text
+	Author text
+	Editor text
+	Open bool
+}
+type Snapshot struct {
+	Project text
+	Field text
+	Options map[text] text
+	Cards[] Card
+}
+
+fn member(value json.Value, name text) -> json.Value{
+	let v, found = json.Field(value, name)
+	if found != json.Status.Ok{ return json.Value{}}
+	return v
+}
+
+fn stringField(value json.Value, name text) -> text {
+	let v = member(value, name)
+	if v.Kind == json.Kind.String{ return v.Scalar}
+	return ""
+}
+
+fn quoted(value text) -> text {
+	let v, status = json.Emit(json.Value{ Kind: json.Kind.String, Scalar: value}, json.DefaultLimits())
+	if status != json.Status.Ok{ return ""}
+	return v
+}
+
+fn token(c Client) -> (text, text) {
+	let r = process.Run(c.Exec, process.Request{ Executable: c.Config.Gh, Directory: "/", Args: [] text { "auth", "token"},
+		Environment: settings.GitEnvironment(c.Config.Path), TimeoutMS: 5000, Stdout: process.StreamMode.Capture, StdoutBytes: 4096, Stderr: process.StreamMode.Discard})
+	if r.Outcome != process.Outcome.Exited || r.ExitCode != 0 { return "", "gh auth token failed. Check gh auth status."}
+	let secret = text.Trim(text(r.Stdout))
+	if secret == "" || text.Contains(secret, "\n") { return "", "invalid gh auth token output"}
+	return secret, ""
+}
+
+fn request(c Client, query text, variables text) -> (json.Value, text) {
+	let body = "{\"query\":" + quoted(query) + ",\"variables\":" + variables + "}"
+	for var attempt = 0; attempt < 2; attempt ++ {
+		let credential, problem = token(c)
+		if problem != "" { return json.Value{}, problem}
+		let response = http.Fetch(c.Network, http.ClientRequest{ URL: c.Config.API, Method: "POST", Authorization: "Bearer " + credential,
+			Headers: [] http.Header{ http.Header{ Name: "Content-Type", Value: "application/json"}}, Body: [] byte(body),
+			ConnectMS: 2500, TimeoutMS: 8000, MaxResponseBytes: 1048573})
+		if response.Outcome != http.ClientOutcome.Completed{ return json.Value{}, "GitHub request failed"}
+		if response.Status == 401 && attempt == 0 { continue}
+		if response.Status == 403 || response.Status == 429 || response.Status == 200 {
+			let delay, hasDelay = http.ResultHeader(response, "Retry-After")
+			let reset, hasReset = http.ResultHeader(response, "X-RateLimit-Reset")
+			let remaining, hasRemaining = http.ResultHeader(response, "X-RateLimit-Remaining")
+			var seconds i64 = 0
+			if hasDelay { let n, parsed = text.ParseI64(delay); if parsed == text.ParseI64Status.Ok{ seconds = n}}
+			if seconds == 0 && hasReset && hasRemaining && remaining == "0" {
+				let n, parsed = text.ParseI64(reset)
+				if parsed == text.ParseI64Status.Ok{ seconds = n - time.NowMS() / 1000 + 1}
+			}
+			// GitHub's limits reset within an hour.
+			if seconds > 3600 { seconds = 3600}
+			if seconds > 0 {
+				cli.Err($"GitHub rate limit: waiting ${seconds} seconds. Agents keep running.\n")
+				time.SleepMS(seconds * 1000)
+			}
+		}
+		if response.Status != 200 { return json.Value{}, $"GitHub returned HTTP ${response.Status}"}
+		let document, parsed = json.Parse(text(response.Body), json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 32})
+		let data = member(document, "data")
+		if parsed != json.Status.Ok || member(document, "errors").Kind != json.Kind.Invalid || data.Kind != json.Kind.Object{
+			return json.Value{}, "invalid or incomplete GitHub response"
+		}
+		return data, ""
+	}
+	return json.Value{}, "GitHub authentication failed"
+}
+
+fn pageQuery() -> text {
+	return "query($owner:String!,$number:Int!,$after:String){user(login:$owner){projectV2(number:$number){id public closed field(name:\"Status\"){... on ProjectV2SingleSelectField{id options{id name}}} items(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title state author{login} repository{nameWithOwner}}}}}}}}"
+}
+
+fn schema(project json.Value, snapshot mut Snapshot) -> text {
+	let publicValue = member(project, "public")
+	let closed = member(project, "closed")
+	if publicValue.Kind != json.Kind.Boolean || closed.Kind != json.Kind.Boolean{ return "invalid GitHub project response"}
+	if publicValue.Truth || closed.Truth{ return "settings: choose an open, private board"}
+	let field = member(project, "field")
+	snapshot.Project = stringField(project, "id")
+	snapshot.Field = stringField(field, "id")
+	if snapshot.Project == "" || snapshot.Field == "" { return "settings: configure the board Status field"}
+	snapshot.Options = make(map[text] text)
+	let options = member(field, "options")
+	if options.Kind != json.Kind.Array{ return "settings: configure board status options"}
+	for var i = 0; i < len(options.Values); i ++ {
+		let option = options.Values[i]
+		snapshot.Options[stringField(option, "name")] = stringField(option, "id")
+	}
+	let required = [] text { "Backlog", "Queued", "Working", "Needs you", "Ready to land", "Landed"}
+	for var i = 0; i < len(required); i ++ {
+		if snapshot.Options[required[i]] == "" { return "settings: add missing board status " + required[i]}
+	}
+	return ""
+}
+
+fn parseCard(node json.Value, repository text) -> (Card, text) {
+	let content = member(node, "content")
+	let archived = member(node, "isArchived")
+	if archived.Kind != json.Kind.Boolean || stringField(node, "id") == "" { return Card{}, "invalid board item"}
+	if archived.Truth || content.Kind == json.Kind.Null{ return Card{}, ""}
+	let kind = stringField(content, "__typename")
+	if kind == "" { return Card{}, "missing board item type"}
+	if kind != "Issue" { return Card{}, ""}
+	let repo = stringField(member(content, "repository"), "nameWithOwner")
+	if repo == "" { return Card{}, "missing issue repository"}
+	if repo != repository { return Card{}, ""}
+	let author = member(content, "author")
+	if author.Kind != json.Kind.Null && stringField(author, "login") == "" { return Card{}, "invalid issue author"}
+	if member(content, "title").Kind != json.Kind.String{ return Card{}, "missing issue title"}
+	let number, parsed = json.I64(member(content, "number"))
+	let state = stringField(content, "state")
+	let status = member(node, "status")
+	if parsed != json.Status.Ok || number <= 0 || (state != "OPEN" && state != "CLOSED") || stringField(content, "id") == "" || (status.Kind != json.Kind.Null && stringField(status, "name") == "") {
+		return Card{}, "incomplete board issue"
+	}
+	return Card{ ID: stringField(node, "id"), IssueID: stringField(content, "id"), Number: number, Open: state == "OPEN", Status: stringField(status, "name"), Title: stringField(content, "title"), Author: stringField(member(content, "author"), "login")}, ""
+}
+
+fn Read(c Client) -> (Snapshot, text) {
+	var snapshot = Snapshot{ Options: make(map[text] text), Cards: [] Card{}}
+	var warning = ""
+	var cursor = "null"
+	var visited = make(map[text] bool)
+	var seen = make(map[i64] bool)
+	for ! visited[cursor]{
+		visited[cursor] = true
+		let variables = "{\"owner\":" + quoted(c.Config.Owner) + ",\"number\":" + text.FormatI64(c.Config.Number) + ",\"after\":" + cursor + "}"
+		let data, problem = request(c, pageQuery(), variables)
+		if problem != "" { return Snapshot{}, problem}
+		let project = member(member(data, "user"), "projectV2")
+		let previous = snapshot.Project
+		let invalid = schema(project, mut snapshot)
+		if invalid != "" { if ! text.HasPrefix(invalid, "settings:") { return Snapshot{}, invalid}; warning = invalid}
+		if previous != "" && previous != snapshot.Project{ return Snapshot{}, "project changed during pagination"}
+		let items = member(project, "items")
+		let nodes = member(items, "nodes")
+		let page = member(items, "pageInfo")
+		let more = member(page, "hasNextPage")
+		if nodes.Kind != json.Kind.Array || more.Kind != json.Kind.Boolean{ return Snapshot{}, "invalid GitHub page"}
+		for var i = 0; i < len(nodes.Values); i ++ {
+			let card, bad = parseCard(nodes.Values[i], c.Config.Repository)
+			if bad != "" { return Snapshot{}, bad}
+			if card.ID != "" {
+				if seen[card.Number]{ return Snapshot{}, "duplicate issue during pagination"}
+				seen[card.Number] = true
+				snapshot.Cards = append(snapshot.Cards, card)
+			}
+		}
+		if ! more.Truth{ return snapshot, warning}
+		let end = stringField(page, "endCursor")
+		if end == "" { return Snapshot{}, "missing GitHub page cursor"}
+		cursor = quoted(end)
+	}
+	return Snapshot{}, "repeated GitHub page cursor"
+}
+
+fn Refresh(c Client, old Card, project text) -> (Card, text) {
+	let query = "query($id:ID!){node(id:$id){... on ProjectV2Item{id isArchived project{id} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title body state lastEditedAt author{login} editor{login} repository{nameWithOwner}}}}}}"
+	let data, problem = request(c, query, "{\"id\":" + quoted(old.ID) + "}")
+	if problem != "" { return Card{}, problem}
+	let node = member(data, "node")
+	if node.Kind == json.Kind.Null{ return Card{}, ""}
+	var card, invalid = parseCard(node, c.Config.Repository)
+	if invalid != "" || card.ID == "" { return Card{}, invalid}
+	let issue = member(node, "content")
+	let editor = member(issue, "editor")
+	if card.ID != old.ID || card.IssueID != old.IssueID || card.Number != old.Number || stringField(member(node, "project"), "id") != project || member(issue, "body").Kind != json.Kind.String || (editor.Kind != json.Kind.Null && stringField(editor, "login") == "") { return Card{}, "incomplete issue recheck"}
+	card.Body = stringField(issue, "body")
+	card.Editor = stringField(editor, "login")
+	if editor.Kind == json.Kind.Null{
+		let edited = member(issue, "lastEditedAt")
+		if edited.Kind == json.Kind.Invalid{ return Card{}, "missing issue edit history"}
+		if edited.Kind == json.Kind.Null{ card.Editor = card.Author}
+	}
+	return card, ""
+}
+
+fn Allowed(c Client, login text) -> bool {
+	for var i = 0; i < len(c.Config.Authors); i ++ {
+		if c.Config.Authors[i] == login { return true}
+	}
+	return false
+}
+
+fn Move(c Client, snapshot Snapshot, card Card, status text) -> text {
+	let query = "mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}){projectV2Item{id}}}"
+	let variables = "{\"project\":" + quoted(snapshot.Project) + ",\"item\":" + quoted(card.ID) + ",\"field\":" + quoted(snapshot.Field) + ",\"option\":" + quoted(snapshot.Options[status]) + "}"
+	let data, problem = request(c, query, variables)
+	if problem != "" { return problem}
+	if stringField(member(member(data, "updateProjectV2ItemFieldValue"), "projectV2Item"), "id") != card.ID{ return "invalid board update response"}
+	return ""
+}

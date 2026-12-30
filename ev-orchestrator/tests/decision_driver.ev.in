@@ -1,0 +1,103 @@
+module main
+use decide
+use settings
+use std.cli
+use std.text
+
+fn action(f decide.Facts, expected text) {
+	let a = decide.Next(f)
+	if a.Kind != expected { fail("expected " + expected + ", got " + a.Kind)}
+}
+
+fn TestV2C2203() {
+	var f = decide.Facts{ Card: "Queued", Open: true, Allowed: true}
+	action(f, "start")
+	f.Busy = true
+	action(f, "wait")
+	f.Busy = false
+	f.Allowed = false
+	action(f, "wait")
+	f.Card = "Needs you"
+	action(f, "Backlog")
+	f.Live = true
+	f.Unrecorded = true
+	action(f, "Working")
+	f.Card = "Working"
+	action(f, "wait")
+	f.Open = false
+	action(f, "stop")
+	f.Open = true
+	f.Card = ""
+	action(f, "stop")
+	f.Listed = true
+	action(f, "Working")
+	f.Listed = false
+	f.Card = "Backlog"
+	action(f, "stop")
+	f.Live = false
+	action(f, "record")
+	f.Unrecorded = false
+	f.Runs = 1
+	action(f, "wait")
+	f.Card = "Queued"
+	f.Failure = "Signaled"
+	action(f, "continue")
+	f.Card = "Working"
+	f.Runs = 20
+	f.Unchanged = true
+	check(decide.Next(f).Reason == "Signaled")
+	f.Failure = ""
+	check(decide.Next(f).Reason == "20 runs")
+	f.Runs = 3
+	f.Refused = "rewrite the message"
+	check(decide.Next(f).Reason == "progress unchanged for three runs")
+	f.Unchanged = false
+	f.Progress = "spec drafted, awaiting approval"
+	action(f, "Needs you")
+	f.Progress = "blocked"
+	action(f, "Needs you")
+	f.Progress = "handed off"
+	f.OpenQuestion = true
+	action(f, "Needs you")
+	f.OpenQuestion = false
+	check(decide.Next(f).Reason == f.Refused)
+	f.Refused = ""
+	action(f, "Ready to land")
+	f.Dirty = true
+	action(f, "continue")
+	f.Busy = true
+	action(f, "wait")
+	f.Busy = false
+	f.Progress = "starting"
+	action(f, "continue")
+	f.Progress = "spec"
+	action(f, "continue")
+	f.Progress = "implementing"
+	action(f, "continue")
+	f.Progress = ""
+	f.ProgressProblem = "unreadable"
+	check(decide.Next(f).Reason == "unreadable")
+}
+
+fn TestSettingsStrict() {
+	let source = "{\"schema\":1,\"board\":{\"owner\":\"o\",\"number\":7},\"repository\":\"o/r\",\"authors\":[\"o\"],\"gh\":\"/gh\",\"path\":\"/bin\",\"codex\":{\"executable\":\"/codex\",\"checkedVersion\":\"1\",\"model\":\"m\",\"effort\":\"low\"}}"
+	let config, problem = settings.ParseConfig(source)
+	check(problem == "" && config.Number == 7 && config.Authors[0] == "o")
+	let unused, unknown = settings.ParseConfig("{\"unexpected\":true," + source[1:])
+	check(text.Contains(unknown, "unexpected"))
+	let missing, absent = settings.ParseConfig("{}")
+	check(text.Contains(absent, "schema"))
+	let template, invalid = settings.Expand("{{UNKNOWN}}", make(map[text] text))
+	check(text.Contains(invalid, "UNKNOWN"))
+	var values = make(map[text] text)
+	values["BODY"] = "{{UNKNOWN}}"
+	let result, valid = settings.Expand("issue {{BODY}}", values)
+	check(valid == "" && result == "issue {{UNKNOWN}}")
+}
+
+fn fail(message text) { cli.Err(message + "\n"); cli.Exit(1)}
+fn check(ok bool) { if ! ok { fail("settings or decision assertion failed")}}
+fn main() -> i32 {
+	if cli.Args()[0] == "settings" { TestSettingsStrict()} else { TestV2C2203()}
+	return 0
+}

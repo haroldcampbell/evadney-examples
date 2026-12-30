@@ -1,0 +1,57 @@
+module p055Run
+use std.test
+use std.time
+use std.cli
+use std.text
+
+fn direct(mode text) {
+	test.Assert(test.StageFixture("ev-orchestrator/ev.json", "unit/ev.json"))
+	test.Assert(test.StageFixture("ev-orchestrator/src/decide", "unit/src/decide"))
+	test.Assert(test.StageFixture("ev-orchestrator/src/settings", "unit/src/settings"))
+	test.Assert(test.StageFixture("ev-orchestrator/tests/decision_driver.ev.in", "unit/src/main.ev"))
+	let formatted = test.RunEv([] text { "fmt", "--check", "unit/src/main.ev"})
+	if formatted.ExitStatus != 0 { raw.TestFail(formatted.Stdout + formatted.Stderr)}
+	let built = test.RunEv([] text { "build", "-o", "unit.evb", "unit"})
+	if built.ExitStatus != 0 { raw.TestFail(built.Stdout + built.Stderr)}
+	let result = test.RunEv([] text { "run", "unit.evb", "--", mode})
+	if result.ExitStatus != 0 { raw.TestFail(result.Stdout + result.Stderr)}
+}
+fn TestSettingsStrict() { direct("settings")}
+fn buildProbe() {
+	test.Assert(test.StageFixture("ev-orchestrator", "tool"))
+	let built = test.RunEv([] text { "build", "-o", "tool.evb", "tool"})
+	if built.ExitStatus != 0 { raw.TestFail(built.Stderr)}
+	let driver = test.RunEv([] text { "build", "-o", "driver.evb", "tool/tests/up_driver.ev"})
+	if driver.ExitStatus != 0 { raw.TestFail(driver.Stderr)}
+}
+fn runProbe(name text) {
+	let result = test.RunEv([] text { "run", "--manifest", "tool/ev.json", "driver.evb", "--", name, raw.TestFixtureRoot(".")})
+	if result.ExitStatus == 0 && ((name == "2213" && text.HasPrefix(result.Stdout, "SKIP 2213:"))) { cli.Out(result.Stdout)} else
+	if result.ExitStatus != 0 || result.Stdout != "ok\n" { raw.TestFail(result.Stdout + result.Stderr)}
+}
+fn integration(name text) { buildProbe(); runProbe(name)}
+
+fn TestV2C2201() { integration("2201")}
+fn TestV2C2202() { integration("2202")}
+fn TestV2C2203() { direct("decide")}
+fn TestV2C2204() { buildProbe(); runProbe("2204-start"); test.Assert(time.SleepMS(301000)); runProbe("2204-end")}
+fn TestV2C2205() { integration("2205")}
+fn TestV2C2206() { integration("2206")}
+fn TestV2C2207() { integration("2207")}
+fn TestV2C2208() { integration("2208")}
+fn TestV2C2209() { integration("2209")}
+fn TestV2C2210() { integration("2210")}
+fn TestV2C2211() { integration("2211")}
+fn TestV2C2212() { integration("2212")}
+fn TestV2C2213() { integration("2213")}
+fn TestV2C2214() { integration("2214")}
+fn TestV2C2215() { integration("2215")}
+fn TestV2C2216() { integration("2216")}
+fn TestReviewRecovery() { integration("recovery")}
+fn TestReviewSlot() { integration("slot")}
+fn TestReviewIsolation() { integration("isolation")}
+fn TestReviewVersionChange() { integration("version_change")}
+fn TestReviewWording() { integration("wording")}
+fn TestReviewStoppedStatus() { integration("stopped_status")}
+fn TestReviewQuiet() { integration("quiet")}
+fn TestReviewHostileRepository() { integration("hostile")}

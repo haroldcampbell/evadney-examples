@@ -4,39 +4,45 @@ use progress
 use render
 use screen
 use state
+use up
 use std.cli
 use std.fs
+use std.json
+use runs
+use sandbox
 use std.path
 use std.text
 
 type Options struct {
 	Root text
+	Data text
 	JSON bool
 }
 
 type ServeOptions struct {
 	Root text
+	Data text
 	Port i64
 }
 
 fn usage(message text) -> i32 {
-	if message != "" { cli.Err("ev-orchestrator: " + message + "\n")}
-	cli.Err("usage: ev-orchestrator status [--root DIR] [--json]\n")
-	cli.Err("       ev-orchestrator serve [--root DIR] [--port N]\n")
+	if message != "" { cli.Err("ev-orchestrator: " + render.Terminal(message) + "\n")}
+	cli.Err("usage: ev-orchestrator up [--root DIR] [--data DIR] [--once] [--poll-ms N]\n       ev-orchestrator check-sandbox [--root DIR]\n       ev-orchestrator status [--root DIR] [--data DIR] [--json]\n")
+	cli.Err("       ev-orchestrator serve [--root DIR] [--data DIR] [--port N]\n")
 	return 2
 }
 
 fn options(args[] text) -> (Options, text) {
-	if len(args) == 0 || args[0] != "status" { return Options{}, "expected status or serve"}
-	var result Options = Options{ Root: "."}
+	if len(args) == 0 || args[0] != "status" { return Options{}, "expected up, status, serve or check-sandbox"}
+	var result Options = Options{ Data: up.Data()}
 	var i i64 = 1
 	for i < len(args) {
 		if args[i] == "--json" {
 			result.JSON = true
 			i ++
-		} else if args[i] == "--root" {
-			if i + 1 == len(args) { return Options{}, "--root needs a directory"}
-			result.Root = args[i + 1]
+		} else if args[i] == "--root" || args[i] == "--data" {
+			if i + 1 == len(args) { return Options{}, args[i] + " needs a directory"}
+			if args[i] == "--root" { result.Root = args[i + 1]} else { result.Data = args[i + 1]}
 			i += 2
 		} else {
 			return Options{}, "unknown option " + args[i]
@@ -72,13 +78,13 @@ fn readFailure(status fs.ReadStatus) -> text {
 }
 
 fn load(agent text, mainPath text, worktreePath text) -> model.Item{
-	let override, overrideStatus = fs.ReadText(worktreePath, 262144)
+	let override, overrideStatus = progress.Read(worktreePath)
 	if overrideStatus == fs.ReadStatus.Ok{ return progress.Parse(agent, override)}
 	if overrideStatus != fs.ReadStatus.Missing{
 		return model.Item{ Agent: agent,
 			Reason: "could not read " + worktreePath + ": " + readFailure(overrideStatus)}
 	}
-	let source, read = fs.ReadText(mainPath, 262144)
+	let source, read = progress.Read(mainPath)
 	if read == fs.ReadStatus.Ok{ return progress.Parse(agent, source)}
 	return model.Item{ Agent: agent, Reason: "could not read " + mainPath + ": " + readFailure(read)}
 }
@@ -103,33 +109,98 @@ fn add(report mut model.Report, item model.Item, landed bool) {
 	}
 }
 
-fn Inspect(root text) -> (model.Report, text) {
+fn inspectData(root text, data text) -> (model.Report, text) {
 	let tasks text = path.Join(root, "evadney-proj/.agents/tasks")
 	let entries, listed = fs.ListTree(tasks, 4096)
-	if listed != fs.Status.Ok{ return model.EmptyReport(), "could not read " + tasks}
+	if listed != fs.Status.Ok{
+		let project, found = fs.Metadata(path.Join(root, "evadney-proj"))
+		if listed != fs.Status.Missing || found != fs.Status.Ok || project.Kind != fs.Kind.Directory{
+			return model.EmptyReport(), "could not read " + tasks
+		}
+	}
 	let landed, known = landedTasks(path.Join(tasks, "landed-tasks"))
 	if ! known { return model.EmptyReport(), "could not read " + path.Join(tasks, "landed-tasks")}
 	var report model.Report = model.EmptyReport()
+	var names = [] text {}
+	var seen = make(map[text] bool)
 	for var i = 0; i < len(entries); i ++ {
 		let entry text = entries[i]
 		if ! directProgress(entry) { continue}
 		let agent text = entry[: len(entry) - len("-progress.md")]
+		names = append(names, agent)
+		seen[agent] = true
+	}
+	let sources = [] text { path.Join(root, "worktrees"), path.Join(data, "tasks")}
+	for var j = 0; j < len(sources); j ++ {
+		if data == "" && j == 1 { continue}
+		let dirs, found = fs.ListDirectory(sources[j], 4096)
+		if found == fs.Status.Missing{ continue}
+		if found != fs.Status.Ok{ return report, "could not read " + sources[j]}
+		for var i = 0; i < len(dirs); i ++ {
+			let agent = dirs[i]
+			if seen[agent]{ continue}
+			let dir, kind = fs.Metadata(path.Join(sources[j], agent))
+			if kind != fs.Status.Ok || dir.Kind != fs.Kind.Directory{ continue}
+			if j == 0 {
+				let file, exists = fs.Metadata(path.Join(sources[j], agent + "/evadney-proj/.agents/tasks/" + agent + "-progress.md"))
+				if exists == fs.Status.Missing{ continue}
+			}
+			names = append(names, agent)
+			seen[agent] = true
+		}
+	}
+	for var i = 0; i < len(names); i ++ {
+		let agent = names[i]
+		let entry = agent + "-progress.md"
 		let mainPath text = path.Join(tasks, entry)
 		let worktreePath text = path.Join(root,
 		"worktrees/" + agent + "/evadney-proj/.agents/tasks/" + entry)
-		let item model.Item = load(agent, mainPath, worktreePath)
+		var item model.Item = load(agent, mainPath, worktreePath)
+		if data != "" {
+			let task = path.Join(data, "tasks/" + agent)
+			var n i64 = 0
+			for {
+				let info, found = fs.Metadata(runs.Folder(task, n + 1))
+				if found != fs.Status.Ok || info.Kind != fs.Kind.Directory{ break}
+				n ++
+			}
+			if n > 0 {
+				let body, read = fs.ReadText(runs.Folder(task, n) + ".result.json", 1048576)
+				if read == fs.ReadStatus.Missing{
+					item.Reason = "run " + text.FormatI64(n) + " is unrecorded"
+					report.Working = append(report.Working, item)
+					continue
+				}
+				let result, parsed = json.Parse(body, runs.ResultLimits())
+				let failure, known = json.Field(result, "failure")
+				if parsed != json.Status.Ok || known != json.Status.Ok || failure.Kind != json.Kind.String{
+					item.Reason = "unreadable run result"
+				} else {
+					let state, exists = json.Field(result, "state")
+					if exists == json.Status.Ok && state.Scalar == "Stopped" { if item.OpenQuestion{ report.NeedsYou = append(report.NeedsYou, item)}; continue}
+					item.Reason = failure.Scalar
+					let next, knownNext = json.Field(result, "next")
+					let reason, why = json.Field(result, "reason")
+					if knownNext == json.Status.Ok && why == json.Status.Ok{
+						if next.Scalar == "Needs you" { item.Reason = reason.Scalar; report.NeedsYou = append(report.NeedsYou, item); continue}
+						if next.Scalar == "continue" { item.Reason = reason.Scalar; report.Working = append(report.Working, item); continue}
+					}
+				}
+				if item.Reason != "" { report.NeedsYou = append(report.NeedsYou, item); continue}
+			}
+		}
 		add(mut report, item, taskLanded(item, landed))
 	}
 	return report, ""
 }
 
 fn serveOptions(args[] text) -> (ServeOptions, text) {
-	var result ServeOptions = ServeOptions{ Root: ".", Port: 8765}
+	var result ServeOptions = ServeOptions{ Data: up.Data(), Port: 8765}
 	var i i64 = 1
 	for i < len(args) {
-		if args[i] == "--root" {
-			if i + 1 == len(args) { return ServeOptions{}, "--root needs a directory"}
-			result.Root = args[i + 1]
+		if args[i] == "--root" || args[i] == "--data" {
+			if i + 1 == len(args) { return ServeOptions{}, args[i] + " needs a directory"}
+			if args[i] == "--root" { result.Root = args[i + 1]} else { result.Data = args[i + 1]}
 			i += 2
 		} else if args[i] == "--port" {
 			if i + 1 == len(args) { return ServeOptions{}, "--port needs a number"}
@@ -147,16 +218,30 @@ fn serveOptions(args[] text) -> (ServeOptions, text) {
 }
 
 fn Run(args[] text) -> i32 {
+	if len(args) > 0 && args[0] == "check-sandbox" {
+		var given = ""
+		if len(args) == 3 && args[1] == "--root" { given = args[2]} else if len(args) != 1 { return usage("check-sandbox accepts --root DIR")}
+		let root, bad = up.Root(given)
+		if bad != "" { cli.Err(render.Terminal(bad) + "\n"); return 1}
+		let problem = sandbox.Run(root)
+		if problem != "" { cli.Err(render.Terminal(problem) + "\n"); return 1}
+		return 0
+	}
+	if len(args) > 0 && args[0] == "up" { let problem = up.Run(args); if problem != "" { cli.Err(render.Terminal(problem) + "\n"); return 1}; return 0}
 	if len(args) > 0 && args[0] == "serve" {
 		let selected, problem = serveOptions(args)
 		if problem != "" { return usage(problem)}
-		return screen.Serve(selected.Root, selected.Port, Inspect)
+		let root, bad = up.Root(selected.Root)
+		if bad != "" { cli.Err(render.Terminal(bad) + "\n"); return 1}
+		return screen.Serve(root, selected.Port, selected.Data, inspectData)
 	}
 	let selected, problem = options(args)
 	if problem != "" { return usage(problem)}
-	let report, failure = Inspect(selected.Root)
+	let root, invalid = up.Root(selected.Root)
+	if invalid != "" { cli.Err(render.Terminal(invalid) + "\n"); return 1}
+	let report, failure = inspectData(root, selected.Data)
 	if failure != "" {
-		cli.Err("ev-orchestrator: " + failure + "\n")
+		cli.Err("ev-orchestrator: " + render.Terminal(failure) + "\n")
 		return 1
 	}
 	if selected.JSON{

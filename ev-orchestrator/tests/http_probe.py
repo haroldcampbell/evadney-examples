@@ -29,7 +29,7 @@ progress = tasks / "a-progress.md"
 progress.write_text("Status: blocked\nMilestone: specs/example.md\nUpdated: now\n## Waiting on the maintainer\n- choose\n")
 env = dict(os.environ, EV_CAPABILITIES="network")
 def command(*args):
-    return subprocess.run([ev, "run", artifact, "--", *args], env=env, capture_output=True, timeout=3)
+    return subprocess.run([ev, "run", artifact, "--", *args], env=env, cwd=root, capture_output=True, timeout=3)
 def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

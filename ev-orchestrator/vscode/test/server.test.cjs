@@ -9,7 +9,7 @@ const { operations } = require('../server.cjs');
 
 test('V1-C30 builds, serves status, and cleans up the real process and artifact', async t => {
   const examples = path.resolve(__dirname, '../../..');
-  const executable = path.resolve(examples, '../evadney-lang/release/current/bin/ev');
+  const executable = process.env.EV_PATH || path.resolve(examples, '../evadney-lang/release/current/bin/ev');
   if (!fs.existsSync(executable)) return t.skip('Release executable is absent at ' + executable);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ev-orchestrator-window-'));
   t.after(() => fs.rmSync(root, {recursive: true, force: true}));

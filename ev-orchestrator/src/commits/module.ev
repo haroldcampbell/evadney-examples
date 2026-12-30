@@ -1,0 +1,136 @@
+module commits
+use runs
+use settings
+use std.authority
+use std.fs
+use std.path
+use std.process
+use std.text
+
+fn Repositories() -> [] text { return[] text { "evadney-proj", "evadney-lang", "evadney-examples"}}
+
+type Repo struct {
+	Work text
+	Git text
+	Branch text
+	Message text
+	Env[] text
+}
+
+fn Locate(root text, agent text, name text, search text) -> (Repo, text) {
+	let session = path.Join(root, "worktrees/" + agent)
+	let work = path.Join(session, name)
+	let physical, resolved = fs.ResolvePath(work)
+	let info, inspected = fs.Metadata(work)
+	if resolved != fs.Status.Ok || physical != work || inspected != fs.Status.Ok || info.Kind != fs.Kind.Directory{ return Repo{}, "expected a real repository folder at " + work}
+	let admin = path.Join(root, name + "/.git/worktrees")
+	let entries, listed = fs.ListDirectory(admin, 4096)
+	if listed != fs.Status.Ok{ return Repo{}, "could not inspect " + admin}
+	for var i = 0; i < len(entries); i ++ {
+		let entry = entries[i]
+		let registration = path.Join(admin, entry)
+		let link, read = fs.ReadText(path.Join(registration, "gitdir"), 8192)
+		if read == fs.ReadStatus.Ok && text.Trim(link) == work + "/.git" {
+			return Repo{ Work: work, Git: registration, Branch: "refs/heads/agent/" + agent, Message: path.Join(session, "commits/" + name + ".txt"), Env: settings.GitEnvironment(search)}, ""
+		}
+	}
+	return Repo{}, "missing Git registration for " + work
+}
+
+fn git(grant authority.Capability, repo Repo, command[] text) -> (text, text) {
+	var args = settings.GitArgs(repo.Git)
+	args = append(args, "--work-tree")
+	args = append(args, repo.Work)
+	for var i = 0; i < len(command); i ++ { args = append(args, command[i])}
+	let r = process.Run(grant, process.Request{ Executable: "/usr/bin/git", Directory: "/", Environment: repo.Env, Args: args, TimeoutMS: 30000, Stdout: process.StreamMode.Capture, StdoutBytes: 1048576, Stderr: process.StreamMode.Discard})
+	if r.Outcome != process.Outcome.Exited || r.ExitCode != 0 { return "", "git " + command[0] + " failed for " + repo.Work}
+	return text(r.Stdout), ""
+}
+
+fn indexProblem(grant authority.Capability, repo Repo) -> text {
+	let modes, problem = git(grant, repo, [] text { "ls-files", "--format=%(objectmode)"})
+	if problem != "" { return problem}
+	if text.Contains(modes, "160000") {
+		let unused, failed = git(grant, repo, [] text { "reset", "-q"})
+		if failed != "" { return failed}
+		return "Remove the nested repository from " + path.Base(repo.Work) + " and use scratch instead."
+	}
+	return ""
+}
+
+fn BranchProblem(repo Repo) -> text {
+	let head, read = fs.ReadText(path.Join(repo.Git, "HEAD"), 1024)
+	if read != fs.ReadStatus.Ok || text.Trim(head) != "ref: " + repo.Branch{ return "unexpected HEAD for " + repo.Work}
+	return ""
+}
+
+fn Dirty(grant authority.Capability, repo Repo) -> (bool, text) {
+	let head = BranchProblem(repo)
+	if head != "" { return true, head}
+	let state, problem = git(grant, repo, [] text { "status", "--porcelain", "--ignore-submodules=all"})
+	return state != "", problem
+}
+
+fn Record(grant authority.Capability, repo Repo, receipt text) -> (text, text) {
+	let head = BranchProblem(repo)
+	if head != "" { return "", head}
+	let dir = path.Dir(repo.Message)
+	let physical, resolved = fs.ResolvePath(dir)
+	if resolved == fs.Status.Missing{ return "", ""}
+	if resolved != fs.Status.Ok || physical != dir { return "", "invalid commit message directory"}
+	let file, found = fs.Metadata(repo.Message)
+	if found != fs.Status.Missing && (found != fs.Status.Ok || file.Kind != fs.Kind.Regular) {
+		return "", "expected a regular commit message file"
+	}
+	if found == fs.Status.Missing{
+		let id, prior = fs.ReadText(receipt, 128)
+		if prior == fs.ReadStatus.Missing{ return "", ""}
+		if prior != fs.ReadStatus.Ok{ return "", "could not read commit receipt"}
+		return id, ""
+	}
+	let nested = indexProblem(grant, repo)
+	if nested != "" { return "", nested}
+	let added, problem = git(grant, repo, [] text { "add", "-A"})
+	if problem != "" { return "", problem}
+	let staged = indexProblem(grant, repo)
+	if staged != "" { return "", staged}
+	runs.Boundary("stage")
+	let changed, bad = git(grant, repo, [] text { "diff", "--cached", "--name-only", "--ignore-submodules=all"})
+	if bad != "" { return "", bad}
+	if changed != "" {
+		let message, read = fs.ReadText(repo.Message, 8192)
+		if read != fs.ReadStatus.Ok{ return "", "Rewrite the commit message as text under 8 KiB."}
+		let lower, ok = text.LowerASCII(message)
+		if ! ok || text.Trim(message) == "" { return "", "Rewrite the empty or unreadable commit message."}
+		let match = attribution(message, lower)
+		if match != "" { return "", "Rewrite the commit message without AI tool attribution: '" + match + "'"}
+		let current = BranchProblem(repo)
+		if current != "" { return "", current}
+		let output, failed = git(grant, repo, [] text { "commit", "-m", message})
+		if failed != "" { return "", failed}
+		runs.Boundary("commit")
+	}
+	let id, failure = git(grant, repo, [] text { "rev-parse", "HEAD"})
+	if failure != "" { return "", failure}
+	if fs.Publish(receipt, [] byte(text.Trim(id)), true) != fs.Status.Ok{ return "", "could not publish commit receipt"}
+	if fs.Remove(repo.Message) != fs.Status.Ok{ return "", "could not remove commit message"}
+	runs.Boundary("message")
+	return text.Trim(id), ""
+}
+
+fn attribution(message text, lower text) -> text {
+	let lines, ok = text.Split(message, "\n", 8193)
+	for var i = 0; i < len(lines); i ++ {
+		let line, valid = text.LowerASCII(lines[i])
+		if text.HasPrefix(line, "co-authored-by:") { return lines[i][: len("co-authored-by:")]}
+		if text.HasPrefix(line, "generated with") { return lines[i][: len("generated with")]}
+	}
+	var start i64 = 0
+	for var i = 0; i <= len(lower); i ++ {
+		if i < len(lower) && (text.IsASCIILower(lower[i]) || text.IsASCIIDigit(lower[i]) || lower[i] == '_') { continue}
+		let word = lower[start: i]
+		if word == "claude" || word == "anthropic" || word == "codex" || word == "chatgpt" || word == "openai" || word == "copilot" || word == "gemini" || word == "gpt" { return message[start: i]}
+		start = i + 1
+	}
+	return ""
+}

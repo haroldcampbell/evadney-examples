@@ -1,0 +1,72 @@
+module decide
+use std.text
+
+type Facts struct {
+	Card text
+	Listed bool
+	Open bool
+	Allowed bool
+	Busy bool
+	Live bool
+	Unrecorded bool
+	Runs i64
+	Failure text
+	Progress text
+	StartProblem text
+	ProgressProblem text
+	OpenQuestion bool
+	Question text
+	Unchanged bool
+	Dirty bool
+	Refused text
+}
+type Action struct {
+	Kind text
+	Reason text
+}
+
+fn HandedOff(status text) -> bool {
+	let lower, ok = text.LowerASCII(text.Trim(status))
+	return ok && text.HasPrefix(lower, "handed off")
+}
+
+fn Next(f Facts) -> Action{
+	let withdrawn = !f.Open || (f.Card == "" && ! f.Listed) || f.Card == "Backlog"
+	if f.Live{
+		if withdrawn { return Action{ Kind: "stop"}}
+		if f.Card == "Working" { return Action{ Kind: "wait"}}
+		return Action{ Kind: "Working"}
+	}
+	if f.Unrecorded{ return Action{ Kind: "record"}}
+	if f.Runs == 0 {
+		if f.Card == "Needs you" && f.StartProblem != "" { return Action{ Kind: "wait", Reason: f.StartProblem}}
+		if f.Card == "Queued" && f.Open && f.Allowed && ! f.Busy{ return Action{ Kind: "start"}}
+		if f.Card == "Queued" || f.Card == "Backlog" || (f.Card == "" && ! f.Listed) { return Action{ Kind: "wait"}}
+		return Action{ Kind: "Backlog"}
+	}
+	if withdrawn || f.Card == "Landed" { return Action{ Kind: "wait"}}
+	if f.Card == "Queued" { return resume(f, "Requeued by the maintainer. This is not an approval.")}
+	if f.Failure != "" { return Action{ Kind: "Needs you", Reason: f.Failure}}
+	if f.Runs >= 20 { return Action{ Kind: "Needs you", Reason: "20 runs"}}
+	if f.Unchanged{ return Action{ Kind: "Needs you", Reason: "progress unchanged for three runs"}}
+	let status, lowered = text.LowerASCII(text.Trim(f.Progress))
+	if lowered && (text.Contains(status, "awaiting approval") || text.HasPrefix(status, "blocked")) || f.OpenQuestion{
+		if f.OpenQuestion && f.Question != "" { return Action{ Kind: "Needs you", Reason: f.Question}}
+		return Action{ Kind: "Needs you", Reason: f.Progress}
+	}
+	if f.Refused != "" { return resume(f, f.Refused)}
+	if text.HasPrefix(status, "handed off") {
+		if f.Dirty{ return resume(f, "Handed off with uncommitted files. Leave a commit message for each changed repository.")}
+		return Action{ Kind: "Ready to land"}
+	}
+	if text.HasPrefix(status, "starting") || text.HasPrefix(status, "spec") || text.HasPrefix(status, "implementing") {
+		return resume(f, "Continue from your progress file.")
+	}
+	if f.ProgressProblem != "" { return Action{ Kind: "Needs you", Reason: f.ProgressProblem}}
+	return Action{ Kind: "Needs you", Reason: "missing or unknown progress status"}
+}
+
+fn resume(f Facts, reason text) -> Action{
+	if f.Busy{ return Action{ Kind: "wait"}}
+	return Action{ Kind: "continue", Reason: reason}
+}

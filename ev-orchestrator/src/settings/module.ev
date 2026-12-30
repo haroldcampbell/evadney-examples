@@ -1,0 +1,181 @@
+module settings
+use std.authority
+use std.cli
+use std.fs
+use std.json
+use std.path
+use std.process
+use std.text
+
+type Config struct {
+	Owner text
+	Number i64
+	Repository text
+	Authors[] text
+	Gh text
+	Path text
+	Codex text
+	Version text
+	Model text
+	Effort text
+	API text
+	Kickoff text
+}
+
+fn contains(values[] text, needle text) -> bool {
+	for var i = 0; i < len(values); i ++ {
+		if values[i] == needle { return true}
+	}
+	return false
+}
+
+fn keys(value json.Value, prefix text, required[] text, optional[] text) -> text {
+	if value.Kind != json.Kind.Object{ return prefix + "expected object"}
+	for var i = 0; i < len(value.Names); i ++ {
+		let name = value.Names[i]
+		if ! contains(required, name) && ! contains(optional, name) { return "unknown setting " + prefix + name}
+		for var j = 0; j < i; j ++ {
+			if value.Names[j] == name { return "duplicate setting " + prefix + name}
+		}
+	}
+	for var i = 0; i < len(required); i ++ {
+		if ! contains(value.Names, required[i]) { return "missing setting " + prefix + required[i]}
+	}
+	return ""
+}
+
+fn field(value json.Value, name text) -> json.Value{
+	let selected, status = json.Field(value, name)
+	if status != json.Status.Ok{ return json.Value{}}
+	return selected
+}
+
+fn strings(value json.Value, prefix text, names[] text) -> text {
+	for var i = 0; i < len(names); i ++ {
+		let selected = field(value, names[i])
+		if selected.Kind != json.Kind.String || text.Trim(selected.Scalar) == "" {
+			return "expected nonempty text for " + prefix + names[i]
+		}
+	}
+	return ""
+}
+
+fn ParseConfig(source text) -> (Config, text) {
+	let value, status = json.Parse(source, json.DefaultLimits())
+	if status != json.Status.Ok{ return Config{}, "invalid orchestrator.json"}
+	var problem = keys(value, "", [] text { "schema", "board", "repository", "authors", "gh", "path", "codex"}, [] text { "api"})
+	if problem != "" { return Config{}, problem}
+	let schema, parsed = json.I64(field(value, "schema"))
+	if parsed != json.Status.Ok || schema != 1 { return Config{}, "schema must be 1"}
+	let board = field(value, "board")
+	problem = keys(board, "board.", [] text { "owner", "number"}, [] text {})
+	if problem != "" { return Config{}, problem}
+	problem = strings(board, "board.", [] text { "owner"})
+	if problem != "" { return Config{}, problem}
+	let number, numeric = json.I64(field(board, "number"))
+	if numeric != json.Status.Ok || number < 1 || number > 2147483647 { return Config{}, "invalid board.number"}
+	let codex = field(value, "codex")
+	let names = [] text { "executable", "checkedVersion", "model", "effort"}
+	problem = keys(codex, "codex.", names, [] text {})
+	if problem != "" { return Config{}, problem}
+	problem = strings(codex, "codex.", names)
+	if problem != "" { return Config{}, problem}
+	problem = strings(value, "", [] text { "repository", "path", "gh"})
+	if problem != "" { return Config{}, problem}
+	var config = Config{ Authors: [] text {}, Owner: field(board, "owner").Scalar, Number: number,
+		Repository: field(value, "repository").Scalar, Gh: field(value, "gh").Scalar, Path: field(value, "path").Scalar,
+		Codex: field(codex, "executable").Scalar, Version: field(codex, "checkedVersion").Scalar,
+		Model: field(codex, "model").Scalar, Effort: field(codex, "effort").Scalar, API: "https://api.github.com/graphql"}
+	if ! text.HasPrefix(config.Gh, "/") { return Config{}, "gh must be absolute"}
+	if ! text.HasPrefix(config.Codex, "/") { return Config{}, "codex.executable must be absolute"}
+	if contains(value.Names, "api") {
+		problem = strings(value, "", [] text { "api"})
+		if problem != "" { return Config{}, problem}
+		config.API = field(value, "api").Scalar
+	}
+	if ! text.HasPrefix(config.API, "https://") && ! text.HasPrefix(config.API, "http://127.0.0.1:") && ! text.HasPrefix(config.API, "http://localhost:") && ! text.HasPrefix(config.API, "http://[::1]:") {
+		return Config{}, "api must be an HTTPS endpoint or a loopback HTTP endpoint"
+	}
+	let repo, parts = text.Split(config.Repository, "/", 3)
+	if parts != text.EditStatus.Ok || len(repo) != 2 || repo[0] == "" || repo[1] == "" { return Config{}, "repository must be owner/name"}
+	let authors = field(value, "authors")
+	if authors.Kind != json.Kind.Array || len(authors.Values) == 0 { return Config{}, "authors must be a nonempty list"}
+	for var i = 0; i < len(authors.Values); i ++ {
+		let author = authors.Values[i]
+		if author.Kind != json.Kind.String || text.Trim(author.Scalar) == "" { return Config{}, "invalid authors entry"}
+		config.Authors = append(config.Authors, author.Scalar)
+	}
+	return config, ""
+}
+
+fn GitEnvironment(search text) -> [] text {
+	let home, hasHome = cli.Env("HOME")
+	let lang, hasLang = cli.Env("LANG")
+	var env = [] text { "PATH=" + search, "GIT_TERMINAL_PROMPT=0"}
+	if hasHome { env = append(env, "HOME=" + home)}
+	if hasLang { env = append(env, "LANG=" + lang)}
+	return env
+}
+
+fn GitArgs(directory text) -> [] text {
+	return[] text { "--git-dir", directory, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"}
+}
+
+fn show(grant authority.Capability, root text, file text) -> (text, text) {
+	var args = GitArgs(path.Join(root, "evadney-proj/.git"))
+	args = append(args, "show")
+	args = append(args, "main:" + file)
+	let result = process.Run(grant, process.Request{ Executable: "/usr/bin/git", Directory: "/", Args: args, Environment: GitEnvironment("/usr/bin:/bin"), TimeoutMS: 5000, Stdout: process.StreamMode.Capture, StdoutBytes: 65536, Stderr: process.StreamMode.Discard})
+	if result.Outcome != process.Outcome.Exited || result.ExitCode != 0 { return "", "could not read main:" + file}
+	return text(result.Stdout), ""
+}
+
+fn Expand(template text, values map[text] text) -> (text, text) {
+	var result text = ""
+	var rest = template
+	for text.Contains(rest, "{{") {
+		let begin = text.Index(rest, "{{")
+		result += rest[: begin]
+		rest = rest[begin + 2:]
+		let end = text.Index(rest, "}}")
+		if end < 0 { return "", "unfinished kickoff placeholder"}
+		let name = rest[: end]
+		if ! contains([] text { "NAME", "ISSUE", "TITLE", "BODY", "RELEASE"}, name) { return "", "unknown kickoff placeholder " + name}
+		result += values[name]
+		rest = rest[end + 2:]
+	}
+	return result + rest, ""
+}
+
+fn Load(grant authority.Capability, root text) -> (Config, text) {
+	// A linked checkout has a writable .git file. Only the main checkout may
+	// supply host commands, configuration and repository administration paths.
+	let repos = [] text { "evadney-proj", "evadney-lang", "evadney-examples"}
+	for var i = 0; i < len(repos); i ++ {
+		let git = path.Join(root, repos[i] + "/.git")
+		let info, found = fs.Metadata(git)
+		let actual, resolved = fs.ResolvePath(git)
+		if found != fs.Status.Ok || resolved != fs.Status.Ok || info.Kind != fs.Kind.Directory || actual != git {
+			return Config{}, "use the main checkout for --root; expected a real Git directory at " + git
+		}
+	}
+
+	let source, problem = show(grant, root, ".agents/orchestrator.json")
+	if problem != "" { return Config{}, problem}
+	var config, invalid = ParseConfig(source)
+	if invalid != "" { return Config{}, invalid}
+	let guide, missing = show(grant, root, ".agents/guides/issue-kickoff.md")
+	if missing != "" { return Config{}, missing}
+	let unused, unknown = Expand(guide, make(map[text] text))
+	if unknown != "" { return Config{}, unknown}
+	let marker = "```text\n"
+	let start = text.Index(guide, marker)
+	if start >= 0 {
+		let rest = guide[start + len(marker):]
+		let end = text.Index(rest, "\n```")
+		if end < 0 { return Config{}, "unfinished kickoff text block"}
+		config.Kickoff = rest[: end]
+	} else { config.Kickoff = guide}
+	if text.Trim(config.Kickoff) == "" { return Config{}, "empty kickoff guide"}
+	return config, ""
+}

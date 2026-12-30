@@ -1,0 +1,416 @@
+module up
+use board
+use commits
+use decide
+use progress
+use render
+use runs
+use settings
+use std.authority
+use std.cli
+use std.fs
+use std.json
+use std.path
+use std.process
+use std.text
+use std.time
+use std.trace
+
+type Task struct {
+	Name text
+	Session text
+	Folder text
+	File text
+	Number i64
+	Card board.Card
+	Facts decide.Facts
+	Report process.JobReport
+}
+
+fn Root(given text) -> (text, text) {
+	var start = given
+	if start == "" { start = "."}
+	var directory, resolved = fs.ResolvePath(start)
+	if resolved != fs.Status.Ok{ return "", "could not resolve " + start}
+	for given == "" {
+		let info, found = fs.Metadata(path.Join(directory, "evadney-proj"))
+		if found == fs.Status.Ok && info.Kind == fs.Kind.Directory{ break}
+		let parent = path.Dir(directory)
+		if parent == directory || parent == "" { return "", "could not find evadney-proj; pass --root DIR"}
+		directory = parent
+	}
+	return directory, ""
+}
+
+fn Data() -> text {
+	let home, ok = cli.Env("HOME")
+	if ! ok || home == "" { return ""}
+	return path.Join(home, "Library/Application Support/ev-orchestrator")
+}
+
+fn command(c board.Client, exe text, args[] text) -> (text, text) {
+	var copied = [] text {}
+	for var i = 0; i < len(args); i ++ { copied = append(copied, args[i])}
+	let r = process.Run(c.Exec, process.Request{ Executable: exe, Directory: "/", Environment: settings.GitEnvironment(c.Config.Path), Args: copied, TimeoutMS: 30000, Stdout: process.StreamMode.Capture, StdoutBytes: 65536, Stderr: process.StreamMode.Discard})
+	if r.Outcome != process.Outcome.Exited || r.ExitCode != 0 { return "", exe + " failed"}
+	return text.Trim(text(r.Stdout)), ""
+}
+
+fn key(value json.Value, name text) -> text {
+	let field, ok = json.Field(value, name)
+	if ok != json.Status.Ok || field.Kind != json.Kind.String{ return ""}
+	return field.Scalar
+}
+
+fn readResult(folder text) -> (json.Value, text) {
+	let source, read = fs.ReadText(folder + ".result.json", 1048576)
+	if read == fs.ReadStatus.Missing{ return json.Value{}, ""}
+	if read != fs.ReadStatus.Ok{ return json.Value{}, "unreadable run result"}
+	let result, parsed = json.Parse(source, runs.ResultLimits())
+	if parsed != json.Status.Ok || result.Kind != json.Kind.Object{ return json.Value{}, "invalid run result"}
+	return result, ""
+}
+
+fn inspect(c board.Client, root text, data text, card board.Card) -> (Task, text) {
+	let name = "i" + text.FormatI64(card.Number)
+	let directory = path.Join(data, "tasks/" + name)
+	let session = path.Join(root, "worktrees/" + name)
+	var t = Task{ Name: name, Session: session, Folder: directory, File: path.Join(session, "evadney-proj/.agents/tasks/" + name + "-progress.md"), Card: card, Facts: decide.Facts{ Card: card.Status, Listed: card.ID != "", Open: card.Open, Allowed: board.Allowed(c, card.Author)}}
+	for {
+		let info, found = fs.Metadata(runs.Folder(directory, t.Number + 1))
+		if found == fs.Status.Missing{ break}
+		if found != fs.Status.Ok || info.Kind != fs.Kind.Directory{ return Task{}, "invalid job folder for " + name}
+		t.Number ++
+	}
+	t.Facts.Runs = t.Number
+	if t.Number == 0 {
+		if card.Status == "Needs you" {
+			let reason, read = fs.ReadText(path.Join(directory, "start.problem"), 65536)
+			if read == fs.ReadStatus.Ok{ t.Facts.StartProblem = reason}
+		}
+		return t, ""
+	}
+	let folder = runs.Folder(directory, t.Number)
+	let result, problem = readResult(folder)
+	if problem != "" { return Task{}, problem}
+	if result.Kind == json.Kind.Invalid{
+		t.Report = process.CheckJob(c.Exec, folder)
+		if t.Report.State == process.JobState.Unknown{ return Task{}, "unknown job state"}
+		t.Facts.Live = t.Report.State == process.JobState.Running
+		t.Facts.Unrecorded = !t.Facts.Live
+		return t, ""
+	}
+	t.Facts.Failure = key(result, "failure")
+	t.Facts.Refused = key(result, "refused")
+	let progressProblem = progressFacts(t, key(result, "digest"), mut t.Facts)
+	if progressProblem != "" { return Task{}, progressProblem}
+	return t, ""
+}
+
+fn progressFacts(t Task, digest text, facts mut decide.Facts) -> text {
+	facts.Unchanged = t.Number >= 3 && digest != ""
+	for var i = 1; i < 3 && facts.Unchanged; i ++ {
+		let earlier, unreadable = readResult(runs.Folder(t.Folder, t.Number - i))
+		if unreadable != "" { return unreadable}
+		facts.Unchanged = key(earlier, "digest") == digest
+	}
+	let source, read = progress.Read(t.File)
+	if read != fs.ReadStatus.Ok{ facts.ProgressProblem = "missing or unreadable progress file"} else {
+		let item = progress.Parse(t.Name, source)
+		facts.Progress = item.Status
+		facts.OpenQuestion = item.OpenQuestion
+		facts.Question = item.Question
+		facts.ProgressProblem = item.Reason
+	}
+	return ""
+}
+
+fn dirty(c board.Client, root text, name text) -> (bool, text) {
+	let repos = commits.Repositories()
+	var changes = false
+	for var i = 0; i < len(repos); i ++ {
+		let repo, problem = commits.Locate(root, name, repos[i], c.Config.Path)
+		if problem != "" { return true, problem}
+		let changed, failure = commits.Dirty(c.Exec, repo)
+		if failure != "" { return true, failure}
+		changes = changes || changed
+	}
+	return changes, ""
+}
+
+fn newestThread(folder text, number i64) -> text {
+	for var i = number; i > 0; i -- {
+		let thread = runs.Thread(runs.Folder(folder, i))
+		if thread != "" { return thread}
+	}
+	return ""
+}
+
+fn record(c board.Client, root text, t Task) -> text {
+	let folder = runs.Folder(t.Folder, t.Number)
+	let thread = newestThread(t.Folder, t.Number - 1)
+	let runThread = runs.Thread(folder)
+	var failure = runs.Failure(folder, t.Report, runThread)
+	if failure == "" && thread != "" && thread != runThread { failure = "run returned a different thread id"}
+	var refused = ""
+	var ids = json.Value{ Kind: json.Kind.Object, Names: [] text {}, Values: [] json.Value{}}
+	let names = commits.Repositories()
+	for var i = 0; i < len(names); i ++ {
+		let repo, problem = commits.Locate(root, t.Name, names[i], c.Config.Path)
+		if problem != "" { if failure == "" { failure = problem}; continue}
+		let id, bad = commits.Record(c.Exec, repo, folder + "/commit-" + names[i])
+		if bad != "" {
+			if text.HasPrefix(bad, "Rewrite ") || text.HasPrefix(bad, "Remove the nested") {
+				if refused != "" { refused += " "}
+				refused += names[i] + ": " + bad
+			} else if failure == "" { failure = bad}
+			continue
+		}
+		if id != "" {
+			ids.Names = append(ids.Names, names[i])
+			ids.Values = append(ids.Values, runs.String(id))
+		}
+	}
+	let digest = runs.Digest(t.File)
+	var facts = decide.Facts{ Card: "Working", Open: true, Runs: t.Number, Failure: failure, Refused: refused}
+	let progressProblem = progressFacts(t, digest, mut facts)
+	if progressProblem != "" { return progressProblem}
+	if facts.Failure == "" && decide.HandedOff(facts.Progress) {
+		let changed, wrong = dirty(c, root, t.Name)
+		facts.Dirty = changed
+		facts.Failure = wrong
+	}
+	let next = decide.Next(facts)
+	return runs.PublishResult(folder, t.Report, runThread, failure, refused, digest, next.Kind, next.Reason, ids)
+}
+
+fn ignored() -> text { return "ignored: its author or last editor is not in authors in orchestrator.json"}
+
+fn start(c board.Client, root text, snapshot board.Snapshot, t Task, reason text) -> (bool, text) {
+	let fresh, invalid = board.Refresh(c, t.Card, snapshot.Project)
+	if invalid != "" { return false, "GitHub recheck: " + invalid}
+	if fresh.ID == "" || ! fresh.Open || fresh.Status != t.Card.Status{ return false, ""}
+	if ! board.Allowed(c, fresh.Author) || ! board.Allowed(c, fresh.Editor) { return false, ignored()}
+	let thread = newestThread(t.Folder, t.Number)
+	var prompt = reason
+	if thread == "" {
+		let release, resolved = fs.ResolvePath(path.Join(root, "evadney-lang/release/current"))
+		if resolved != fs.Status.Ok{ return false, "could not resolve pinned release"}
+		var values = make(map[text] text)
+		values["NAME"] = t.Name
+		values["ISSUE"] = text.FormatI64(fresh.Number)
+		values["TITLE"] = fresh.Title
+		values["BODY"] = fresh.Body
+		values["RELEASE"] = path.Base(release)
+		let expanded, bad = settings.Expand(c.Config.Kickoff, values)
+		if bad != "" { return false, bad}
+		prompt = expanded
+	}
+	if len(prompt) > 49152 { return false, "prompt exceeds 48 KiB"}
+	if t.Number == 0 {
+		let info, found = fs.Metadata(t.Session)
+		if found == fs.Status.Missing{
+			let script = path.Join(root, "evadney-proj/.agents/wt.sh")
+			let physical, resolved = fs.ResolvePath(script)
+			if resolved != fs.Status.Ok || physical != script { return false, "expected wt.sh in the main checkout"}
+			let out, problem = command(c, "/bin/sh", [] text { script, "new", t.Name})
+			if problem != "" { return false, "wt.sh new failed"}
+			runs.Boundary("worktree")
+		}
+		let changed, problem = dirty(c, root, t.Name)
+		if problem != "" { return false, problem}
+		if changed { return false, "worktree exists with uncommitted files"}
+	}
+	let names = commits.Repositories()
+	for var i = 0; i < len(names); i ++ {
+		let repo, wrong = commits.Locate(root, t.Name, names[i], c.Config.Path)
+		if wrong != "" { return false, wrong}
+		let branch = commits.BranchProblem(repo)
+		if branch != "" { return false, branch}
+	}
+	let privateTasks = runs.PrivateDir(path.Dir(t.Folder))
+	if privateTasks != "" { return false, privateTasks}
+	let scratch = runs.PrivateDir(path.Join(t.Session, "scratch"))
+	if scratch != "" { return false, scratch}
+	let msg = runs.PrivateDir(path.Join(t.Session, "commits"))
+	if msg != "" { return false, msg}
+	let problem = runs.Launch(c.Exec, c.Config, t.Session, runs.Folder(t.Folder, t.Number + 1), thread, prompt)
+	return problem == "", problem
+}
+
+fn observe(c board.Client, root text, data text, snapshot board.Snapshot) -> ([] Task, text) {
+	var cards = snapshot.Cards
+	var seen = make(map[i64] bool)
+	for var i = 0; i < len(cards); i ++ { seen[cards[i].Number] = true}
+	var problem = ""
+	let files, listed = fs.ListDirectory(path.Join(data, "tasks"), 4096)
+	if listed != fs.Status.Ok && listed != fs.Status.Missing{ problem = "could not list run folders"}
+	for var i = 0; i < len(files); i ++ {
+		let name = files[i]
+		if len(name) < 2 || files[i][0] != 'i' { continue}
+		let n, parsed = text.ParseI64(name[1:])
+		if parsed == text.ParseI64Status.Ok && n > 0 && ! seen[n]{
+			cards = append(cards, board.Card{ Number: n})
+			seen[n] = true
+		}
+	}
+	var tasks = [] Task{}
+	for var i = 0; i < len(cards); i ++ {
+		let t, bad = inspect(c, root, data, cards[i])
+		if bad != "" { problem = problems(problem, "i" + text.FormatI64(cards[i].Number) + ": " + bad); continue}
+		tasks = append(tasks, t)
+	}
+	return tasks, problem
+}
+
+fn move(c board.Client, s board.Snapshot, t Task, status text, reason text) -> text {
+	if t.Card.Status == status { return ""}
+	let problem = board.Move(c, s, t.Card, status)
+	if problem == "" { cli.Out(render.Terminal(t.Name + " " + status + " " + reason) + "\n"); runs.Boundary("card")}
+	return problem
+}
+
+fn problems(previous text, message text) -> text {
+	if previous == "" { return message}
+	if message == "" { return previous}
+	return previous + " | " + message
+}
+
+fn priority(t Task) -> i64 {
+	if t.Facts.Live && decide.Next(t.Facts).Kind == "stop" { return 0}
+	if t.Facts.Live || t.Facts.Unrecorded{ return 1}
+	if t.Card.Status != "Queued" { return 2}
+	return 3
+}
+
+fn versionProblem(c board.Client) -> text {
+	var found, bad = command(c, c.Config.Codex, [] text { "--version"})
+	let expected = "codex-cli " + c.Config.Version
+	if bad == "" && found == expected { return ""}
+	if bad != "" { found = bad}
+	return "found " + found + ", expected " + expected + "; run ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb check-sandbox and update codex.checkedVersion"
+}
+
+fn saveStartProblem(folder text, failure text) -> text {
+	let parent = runs.PrivateDir(path.Dir(folder))
+	if parent != "" { return parent}
+	let dir = runs.PrivateDir(folder)
+	if dir != "" { return dir}
+	if fs.Publish(path.Join(folder, "start.problem"), [] byte(failure), true) != fs.Status.Ok{ return "could not save start problem"}
+	return ""
+}
+
+fn pass(c board.Client, root text, data text, paused text, startup bool) -> (bool, text) {
+	var recorded = false
+	let snapshot, bad = board.Read(c)
+	if bad != "" && (startup || ! text.HasPrefix(bad, "settings:")) { return false, bad}
+	let observed, unknown = observe(c, root, data, snapshot)
+	var problem = problems(problems(paused, bad), unknown)
+	var busy = problem != ""
+	var tasks = [] Task{}
+	for var phase = 0; phase < 4; phase ++ {
+		for var i = 0; i < len(observed); i ++ { if priority(observed[i]) == phase { tasks = append(tasks, observed[i])}}
+	}
+	var live i64 = 0
+	for var i = 0; i < len(tasks); i ++ { if tasks[i].Facts.Live{ live ++}}
+	for var i = 0; i < len(tasks); i ++ {
+		var t = tasks[i]
+		t.Facts.Busy = busy || live > 0
+		if decide.HandedOff(t.Facts.Progress) {
+			let changed, wrong = dirty(c, root, t.Name)
+			if wrong != "" { t.Facts.Failure = wrong}
+			t.Facts.Dirty = changed
+		}
+		let action = decide.Next(t.Facts)
+		var issue = ""
+		if t.Card.Status == "Queued" && t.Card.Open && t.Number == 0 && ! t.Facts.Allowed{ problem = problems(problem, t.Name + ": " + ignored())}
+		if action.Kind == "wait" { continue}
+		if action.Kind == "stop" {
+			let stopped = process.StopJob(c.Exec, runs.Folder(t.Folder, t.Number), 8000)
+			if stopped.State == process.JobState.Running || stopped.State == process.JobState.Unknown{ problem = problems(problem, "could not stop " + t.Name); busy = true; continue}
+			live --
+			cli.Out(t.Name + " stopped\n")
+		} else if action.Kind == "record" {
+			if bad == "" && t.Card.Status == "Queued" { issue = move(c, snapshot, t, "Working", "")}
+			if issue == "" { issue = record(c, root, t)}
+			if issue == "" {
+				let result, invalid = readResult(runs.Folder(t.Folder, t.Number))
+				if invalid != "" || key(result, "next") == "continue" { busy = true}
+				recorded = true; cli.Out(t.Name + " recorded run " + text.FormatI64(t.Number) + "\n")}
+		} else if action.Kind == "start" || action.Kind == "continue" {
+			let version = versionProblem(c)
+			if version != "" { busy = true; problem = problems(problem, version); continue}
+			let started, failure = start(c, root, snapshot, t, action.Reason)
+			if failure != "" {
+				if failure == ignored() { problem = problems(problem, t.Name + ": " + failure); continue}
+				if text.HasPrefix(failure, "GitHub recheck:") { problem = problems(problem, t.Name + ": " + failure); busy = true; continue}
+				if t.Number == 0 { issue = saveStartProblem(t.Folder, failure)}
+				if issue == "" { issue = move(c, snapshot, t, "Needs you", failure)}
+			} else if started {
+				busy = true
+				if t.Card.Status == "Working" { cli.Out(t.Name + " started run " + text.FormatI64(t.Number + 1) + "\n")}
+				issue = move(c, snapshot, t, "Working", "")
+			}
+		} else if bad == "" { issue = move(c, snapshot, t, action.Kind, action.Reason)}
+		if issue != "" { problem = problems(problem, t.Name + ": " + issue); busy = true}
+	}
+	return recorded, problem
+}
+
+fn runLocked(exec authority.Capability, network authority.Capability, root text, data text, poll i64, once bool) -> text {
+	var previous = ""
+	var config, invalid = settings.Load(exec, root)
+	if invalid != "" { return "fix settings on main: " + invalid}
+	var client = board.Client{ Config: config, Exec: exec, Network: network}
+	let version = versionProblem(client)
+	if version != "" { return version}
+	var startup = true
+	for {
+		var paused = ""
+		if ! startup {
+			let latest, bad = settings.Load(exec, root)
+			if bad == "" { client.Config = latest} else { paused = "fix settings on main: " + bad}
+		}
+		let recorded, problem = pass(client, root, data, paused, startup)
+		if startup && text.HasPrefix(problem, "settings:") { return problem}
+		startup = false
+		if once { return problem}
+		if problem != "" && problem != previous { cli.Err(render.Terminal(problem) + "\n")}
+		previous = problem
+		if recorded && poll > 1000 { time.SleepMS(1000)} else { time.SleepMS(poll)}
+	}
+	return ""
+}
+
+fn Run(args[] text) -> text {
+	var root = ""
+	var data = Data()
+	var poll i64 = 30000
+	var once = false
+	for var i = 1; i < len(args); i ++ {
+		let opt = args[i]
+		if opt == "--once" { once = true; continue}
+		if i + 1 >= len(args) { return "missing value for " + opt}
+		i ++
+		if opt == "--root" { root = args[i]} else if opt == "--data" { data = args[i]} else if opt == "--poll-ms" {
+			let n, parsed = text.ParseI64(args[i])
+			if parsed != text.ParseI64Status.Ok || n < 1 || n > 86400000 { return "invalid --poll-ms"}
+			poll = n
+		} else { return "unknown option " + opt}
+	}
+	let exec, allowed = authority.Request(trace.SystemScope.ProcessExec)
+	let network, granted = authority.Request(trace.SystemScope.Network)
+	if ! allowed || ! granted { return "use ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb up"}
+	let absolute, problem = Root(root)
+	if problem != "" { return problem}
+	if data == "" { return "set HOME or pass --data DIR"}
+	let failed = runs.PrivateDir(data)
+	if failed != "" { return failed}
+	let dir, resolved = fs.ResolvePath(data)
+	if resolved != fs.Status.Ok{ return "could not resolve data directory"}
+	let lock, locked = fs.TryLock(path.Join(dir, "up.lock"))
+	if locked != fs.Status.Ok{ return "could not acquire up.lock; another up may be running"}
+	let result = runLocked(exec, network, absolute, dir, poll, once)
+	fs.Unlock(lock)
+	return result
+}
