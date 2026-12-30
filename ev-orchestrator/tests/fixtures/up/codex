@@ -22,6 +22,8 @@ if claude and "checking that your sandbox works" in sys.argv[-1]:
     steps = [line.split(": ",1)[1] for line in sys.argv[-1].splitlines() if re.match(r"\d\. ", line)]
     files = [re.search(r"create (.+) with the text", step).group(1) for step in steps[1:4]]
     script, answer = shlex.split(steps[0])[1:]
+    # The name that this check gives everything it makes.
+    with (base/"names").open("a") as names: names.write(Path(script).parents[1].name+"\n")
     resumed = "--resume" in sys.argv
     assert resumed == (answer == "resumed.txt") and (not resumed or sys.argv[sys.argv.index("--resume")+1] == "thread-check")
     print(json.dumps(dict(type="system", subtype="init", session_id="thread-check")))

@@ -949,12 +949,14 @@ def sandbox_plays(names):
         done = plays[play]
         assert done.returncode == 1 and "inconclusive" in done.stderr and "OPEN" not in done.stdout, (play,done.stdout,done.stderr)
         assert ("blocked" in done.stdout) == (play == "resumed-refuse"), (play,done.stdout)
-    # Nothing is left behind, and no value that was read is shown.
+    # Nothing of ours is left behind (another test may be checking too), and no value that was read is shown.
     assert not any("dummy" in d.stdout+d.stderr or "marker" in d.stdout+d.stderr for d in plays.values())
+    ours = ["ev-orchestrator-check."+n for n in set((base/"names").read_text().split())]
+    assert len(ours) == len(names)
     left = [p for d in (user.pw_dir,user.pw_dir+"/.claude",user.pw_dir+"/.codex","/private/tmp","/private/tmp/claude",f"/private/tmp/claude-{os.getuid()}",f"/private/tmp/claude-{os.getuid()}/s")
-            if os.path.isdir(d) for p in os.listdir(d) if "ev-orchestrator-check" in p]
+            if os.path.isdir(d) for p in os.listdir(d) if any(n in p for n in ours)]
     jobs = subprocess.run(["/bin/launchctl","list"],capture_output=True,text=True).stdout
-    assert not left and "ev-orchestrator-check" not in jobs, left
+    assert not left and not any(n in jobs for n in ours), left
 
 # One test may take 30 seconds, so the plays are in three parts.
 def case_2403(): return sandbox_plays(("blocked","hidden","file-tool","resumed-open"))
