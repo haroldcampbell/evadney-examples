@@ -22,15 +22,17 @@ type Item struct {
 	Code text
 	Changed text
 	Pending bool
+	RetryAtMS i64
 }
 
 type Report struct {
 	NeedsYou[] Item
+	Waiting[] Item
 	Working[] Item
 	ReadyToLand[] Item
 	Landed[] Item
 }
 
 fn EmptyReport() -> Report{
-	return Report{ NeedsYou: [] Item{}, Working: [] Item{}, ReadyToLand: [] Item{}, Landed: [] Item{}}
+	return Report{ Waiting: [] Item{}, NeedsYou: [] Item{}, Working: [] Item{}, ReadyToLand: [] Item{}, Landed: [] Item{}}
 }

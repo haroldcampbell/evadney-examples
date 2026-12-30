@@ -1,0 +1,97 @@
+module heavy
+use runs
+use std.authority
+use std.cli
+use std.fs
+use std.path
+use std.process
+use std.text
+use std.time
+use std.trace
+
+fn Prefix(root text, release text, data text, defaultData text) -> (text, text) {
+	let example = path.Join(root, "evadney-examples")
+	let files = [] text { path.Join(release, "bin/ev"), path.Join(example, "ev-orchestrator/ev.json"), path.Join(example, "build/ev-orchestrator.evb")}
+	for var i = 0; i < len(files); i ++ {
+		let file, status = fs.Metadata(files[i])
+		if status != fs.Status.Ok || file.Kind != fs.Kind.Regular{ return "", "missing heavy command artifact: " + files[i]}
+	}
+	var options = ""
+	if data != defaultData { options = " --data " + runs.ShellQuote(data)}
+	return runs.ShellQuote(files[0]) + " run --manifest " + runs.ShellQuote(files[1]) + " " + runs.ShellQuote(files[2]) + " heavy" + options + " --", ""
+}
+
+type HeavyWait struct { Announced bool}
+fn takeHeavy(file text, wait mut HeavyWait) -> (fs.Lock, text) {
+	let info, found = fs.Metadata(file)
+	if found != fs.Status.Ok || info.Kind != fs.Kind.Regular{ return fs.Lock{}, "missing heavy lock: " + file}
+	for {
+		let lock, status = fs.TryLock(file)
+		if status == fs.Status.Ok{ return lock, ""}
+		if status != fs.Status.Occupied{ return fs.Lock{}, "could not open heavy lock: " + file}
+		if ! wait.Announced{ cli.Err("Waiting for heavy work.\n"); wait.Announced = true}
+		time.SleepMS(100)
+	}
+	return fs.Lock{}, "could not acquire heavy lock"
+}
+
+fn Run(args[] text, defaultData text) -> (i32, text) {
+	var data = defaultData
+	var i = 1
+	if len(args) > 3 && args[1] == "--data" { data = args[2]; i = 3}
+	if len(args) <= i + 1 || args[i] != "--" || data == "" { return 2, "expected heavy [--data DIR] -- COMMAND [ARG ...]"}
+	let cwd, resolved = fs.ResolvePath(".")
+	if resolved != fs.Status.Ok{ return 1, "could not resolve working directory"}
+	let grant, allowed = authority.Request(trace.SystemScope.ProcessExec)
+	if ! allowed { return 1, "heavy requires process.exec"}
+	var wait = HeavyWait{}
+	var directory = cwd
+	var held = false
+	var runLock fs.Lock
+	for directory != "/" {
+		let name = path.Base(directory)
+		if path.Base(path.Dir(directory)) == "worktrees" && text.HasPrefix(name, "i") {
+			let n, parsed = text.ParseI64(name[1:])
+			if parsed == text.ParseI64Status.Ok && n > 0 && name == "i" + text.FormatI64(n) {
+				let task = path.Join(data, "tasks/" + name)
+				var run = 0
+				for { let info, status = fs.Metadata(runs.Folder(task, run + 1)); if status == fs.Status.Missing{ break}; if status != fs.Status.Ok || info.Kind != fs.Kind.Directory{ return 1, "invalid run directory"}; run ++}
+				if run == 0 { return 1, "no run for " + name}
+				let lock, bad = takeHeavy(runs.Folder(task, run) + ".heavy.lock", mut wait)
+				if bad != "" { return 1, bad}
+				runLock = lock; held = true
+				break
+			}
+		}
+		directory = path.Dir(directory)
+	}
+	let shared, bad = takeHeavy(path.Join(data, "heavy.lock"), mut wait)
+	if bad != "" { return 1, bad}
+	let names = [] text { "PATH", "HOME", "USER", "LANG", "TMPDIR", "EV_CAPABILITIES"}
+	var env = [] text {}
+	for var k = 0; k < len(names); k ++ { let v, ok = cli.Env(names[k]); if ok { env = append(env, names[k] + "=" + v)}}
+	var exe = args[i + 1]
+	if ! text.Contains(exe, "/") {
+		let search, ok = cli.Env("PATH")
+		let paths, split = text.Split(search, ":", 1024)
+		let name = exe
+		exe = ""
+		for var k = 0; k < len(paths); k ++ {
+			let candidate, resolved = fs.ResolvePath(path.Join(paths[k], name))
+			if resolved != fs.Status.Ok{ continue}
+			let file, found = fs.Metadata(candidate)
+			if found == fs.Status.Ok && file.Kind == fs.Kind.Regular && file.Executable{ exe = candidate; break}
+		}
+		if exe == "" { return 127, "could not find command: " + name}
+	}
+	let physical, status = fs.ResolvePath(exe)
+	if status != fs.Status.Ok{ return 127, "could not find command: " + exe}
+	var child = [] text {}
+	for var j = i + 2; j < len(args); j ++ { child = append(child, args[j])}
+	let result = process.Run(grant, process.Request{ Executable: physical, Directory: cwd, Args: child, Environment: env, TimeoutMS: 1800000, Stdout: process.StreamMode.Inherit, Stderr: process.StreamMode.Inherit})
+	fs.Unlock(shared)
+	if held { fs.Unlock(runLock)}
+	if result.Outcome == process.Outcome.Exited{ return result.ExitCode, ""}
+	if result.Outcome == process.Outcome.Signaled{ return i32(128 + result.Signal), ""}
+	return 1, "heavy command did not complete"
+}

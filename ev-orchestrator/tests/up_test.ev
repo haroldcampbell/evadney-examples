@@ -26,7 +26,7 @@ fn buildProbe() {
 }
 fn runProbe(name text) {
 	let result = test.RunEv([] text { "run", "--manifest", "tool/ev.json", "driver.evb", "--", name, raw.TestFixtureRoot(".")})
-	if result.ExitStatus == 0 && ((name == "2213" || name == "2307") && text.HasPrefix(result.Stdout, "SKIP " + name + ":")) { cli.Out(result.Stdout)} else
+	if result.ExitStatus == 0 && ((name == "2213" || name == "2307" || name == "2403") && text.HasPrefix(result.Stdout, "SKIP " + name + ":")) { cli.Out(result.Stdout)} else
 	if result.ExitStatus != 0 || result.Stdout != "ok\n" { raw.TestFail(result.Stdout + result.Stderr)}
 }
 fn integration(name text) { buildProbe(); runProbe(name)}
@@ -74,6 +74,7 @@ fn TestV2C2314() { integration("2314")}
 
 fn TestV2C2401() { integration("2401")}
 fn TestV2C2402() { integration("2402")}
+fn TestV2C2403() { integration("2403")}
 fn TestV2C2404() { integration("2404")}
 fn TestV2C2405() { integration("2405")}
 fn TestV2C2405NetworkIsFree() { integration("2405_free")}
@@ -81,3 +82,13 @@ fn TestV2C2406() { integration("2406")}
 fn TestV2C2407() { integration("2407")}
 fn TestV2C2408() { integration("2408")}
 fn TestV2C2415() { integration("2415")}
+fn TestV2C2409() { integration("2409")}
+fn TestV2C2410() { integration("2410")}
+fn TestV2C2411() { integration("2411")}
+fn TestV2C2412() { integration("2412")}
+fn TestV2C2413() { integration("2413")}
+fn TestV2C2414() { integration("2414")}
+fn TestV2C2416() { integration("2416")}
+fn TestV2C2417() { integration("2417")}
+fn TestV2C2414NoCommit() { integration("2414_no_commit")}
+fn TestV2C2414ByHand() { integration("2414_by_hand")}

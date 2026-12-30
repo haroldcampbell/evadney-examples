@@ -109,6 +109,7 @@ fn TestV1C03TextSectionsCountsAndFields() {
 	"      Milestone: milestones/work.md\n" +
 	"      Question: nothing\n" +
 	"      Updated: work-time\n\n" +
+	"WAITING (0)\n\n" +
 	"READY TO LAND (1)\n" +
 	"     ready\n" +
 	"      Status: handed off exactly\n" +

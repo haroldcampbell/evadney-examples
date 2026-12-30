@@ -18,6 +18,8 @@ type Config struct {
 	Harness text
 	Agents i64
 	MemoryGB i64
+	MemoryOverride bool
+	AvailableBytes i64
 	RunMS i64
 	OutputBytes i64
 	SilenceMS i64
@@ -131,7 +133,7 @@ fn ParseConfig(source text) -> (Config, text) {
 	if config.MemoryGB < 1 { return Config{}, "invalid memoryGB"}
 	let limits = field(value, "limits")
 	if contains(value.Names, "limits") {
-		problem = keys(limits, "limits.", [] text {}, [] text { "runMS", "outputBytes", "silenceMS", "retryMS", "transientMS"})
+		problem = keys(limits, "limits.", [] text {}, [] text { "runMS", "outputBytes", "silenceMS", "retryMS", "transientMS", "availableBytes"})
 		if problem != "" { return Config{}, problem}
 	}
 	config.RunMS = integer(limits, "runMS", 7200000, 7200000)
@@ -160,6 +162,12 @@ fn ParseConfig(source text) -> (Config, text) {
 	if ! text.HasPrefix(config.API, "https://") && ! text.HasPrefix(config.API, "http://127.0.0.1:") && ! text.HasPrefix(config.API, "http://localhost:") && ! text.HasPrefix(config.API, "http://[::1]:") {
 		return Config{}, "api must be an HTTPS endpoint or a loopback HTTP endpoint"
 	}
+	if contains(limits.Names, "availableBytes") {
+		let bytes, parsed = json.I64(field(limits, "availableBytes"))
+		if ! text.HasPrefix(config.API, "http://127.0.0.1:") || text.Contains(config.API, "@") || parsed != json.Status.Ok || bytes < - 1 { return Config{}, "limits.availableBytes requires a loopback test board and at least -1"}
+		config.AvailableBytes = bytes
+		config.MemoryOverride = true
+	}
 	let repo, parts = text.Split(config.Repository, "/", 3)
 	if parts != text.EditStatus.Ok || len(repo) != 2 || repo[0] == "" || repo[1] == "" { return Config{}, "repository must be owner/name"}
 	let authors = field(value, "authors")
@@ -185,11 +193,11 @@ fn GitArgs(directory text) -> [] text {
 	return[] text { "--git-dir", directory, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false"}
 }
 
-fn show(grant authority.Capability, root text, file text) -> (text, text) {
+fn show(grant authority.Capability, root text, file text, stop fn() -> bool) -> (text, text) {
 	var args = GitArgs(path.Join(root, "evadney-proj/.git"))
 	args = append(args, "show")
 	args = append(args, "main:" + file)
-	let result = process.Run(grant, process.Request{ Executable: "/usr/bin/git", Directory: "/", Args: args, Environment: GitEnvironment("/usr/bin:/bin"), TimeoutMS: 5000, Stdout: process.StreamMode.Capture, StdoutBytes: 65536, Stderr: process.StreamMode.Discard})
+	let result = process.RunControlled(grant, process.Request{ Executable: "/usr/bin/git", Directory: "/", Args: args, Environment: GitEnvironment("/usr/bin:/bin"), TimeoutMS: 5000, Stdout: process.StreamMode.Capture, StdoutBytes: 65536, Stderr: process.StreamMode.Discard}, [] byte {}, stop)
 	if result.Outcome != process.Outcome.Exited || result.ExitCode != 0 { return "", "could not read main:" + file}
 	return text(result.Stdout), ""
 }
@@ -204,14 +212,16 @@ fn Expand(template text, values map[text] text) -> (text, text) {
 		let end = text.Index(rest, "}}")
 		if end < 0 { return "", "unfinished kickoff placeholder"}
 		let name = rest[: end]
-		if ! contains([] text { "NAME", "ISSUE", "TITLE", "BODY", "RELEASE"}, name) { return "", "unknown kickoff placeholder " + name}
+		if ! contains([] text { "NAME", "ISSUE", "TITLE", "BODY", "RELEASE", "HEAVY"}, name) { return "", "unknown kickoff placeholder " + name}
 		result += values[name]
 		rest = rest[end + 2:]
 	}
 	return result + rest, ""
 }
 
-fn Load(grant authority.Capability, root text) -> (Config, text) {
+fn Load(grant authority.Capability, root text) -> (Config, text) { return LoadUntil(grant, root, fn() -> bool { return false})}
+
+fn LoadUntil(grant authority.Capability, root text, stop fn() -> bool) -> (Config, text) {
 	// A linked checkout has a writable .git file. Only the main checkout may
 	// supply host commands, configuration and repository administration paths.
 	let repos = Repositories()
@@ -224,11 +234,11 @@ fn Load(grant authority.Capability, root text) -> (Config, text) {
 		}
 	}
 
-	let source, problem = show(grant, root, ".agents/orchestrator.json")
+	let source, problem = show(grant, root, ".agents/orchestrator.json", stop)
 	if problem != "" { return Config{}, problem}
 	var config, invalid = ParseConfig(source)
 	if invalid != "" { return Config{}, invalid}
-	let guide, missing = show(grant, root, ".agents/guides/issue-kickoff.md")
+	let guide, missing = show(grant, root, ".agents/guides/issue-kickoff.md", stop)
 	if missing != "" { return Config{}, missing}
 	let unused, unknown = Expand(guide, make(map[text] text))
 	if unknown != "" { return Config{}, unknown}

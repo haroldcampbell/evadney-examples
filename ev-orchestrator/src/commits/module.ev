@@ -104,10 +104,19 @@ fn Record(grant authority.Capability, repo Repo, receipt text) -> (text, text) {
 		if match != "" { return "", "Rewrite the commit message without AI tool attribution: '" + match + "'"}
 		let current = BranchProblem(repo)
 		if current != "" { return "", current}
+		// A staged change distinguishes a real commit from a message on an
+		// unchanged tree, including after a restart at the commit boundary.
+		if fs.Publish(receipt, [] byte(""), true) != fs.Status.Ok{ return "", "could not record staged change"}
 		let output, failed = Git(grant, repo, [] text { "commit", "-m", message})
 		if failed != "" { return "", failed}
 		runs.Boundary("commit")
 	}
+	let stagedChange, seen = fs.Metadata(receipt)
+	if seen == fs.Status.Missing{
+		if fs.Remove(repo.Message) != fs.Status.Ok{ return "", "could not remove unused commit message"}
+		return "", ""
+	}
+	if seen != fs.Status.Ok{ return "", "could not read staged change"}
 	let id, failure = Git(grant, repo, [] text { "rev-parse", "HEAD"})
 	if failure != "" { return "", failure}
 	if fs.Publish(receipt, [] byte(text.Trim(id)), true) != fs.Status.Ok{ return "", "could not publish commit receipt"}

@@ -15,6 +15,7 @@ type Client struct {
 	Network authority.Capability
 }
 type Card struct {
+	After text
 	Harness text
 	ID text
 	IssueID text
@@ -60,12 +61,15 @@ fn token(c Client) -> (text, text) {
 	return secret, ""
 }
 
-fn Limited(c Client) -> bool {
+fn RetryAt(c Client) -> i64 {
 	let date, read = fs.ReadText(c.LimitFile, 32)
-	if read != fs.ReadStatus.Ok{ return false}
+	if read != fs.ReadStatus.Ok{ return 0}
 	let until, parsed = text.ParseI64(date)
-	return parsed == text.ParseI64Status.Ok && until > time.NowMS()
+	if parsed == text.ParseI64Status.Ok && until > time.NowMS() { return until}
+	return 0
 }
+
+fn Limited(c Client) -> bool { return RetryAt(c) > 0}
 
 fn request(c Client, query text, variables text) -> (json.Value, text) {
 	if Limited(c) { return json.Value{}, "GitHub rate limit"}
@@ -107,7 +111,7 @@ fn request(c Client, query text, variables text) -> (json.Value, text) {
 }
 
 fn pageQuery() -> text {
-	return "query($owner:String!,$number:Int!,$after:String){user(login:$owner){projectV2(number:$number){id public closed field(name:\"Status\"){... on ProjectV2SingleSelectField{id options{id name}}} items(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived harness:fieldValueByName(name:\"Harness\"){... on ProjectV2ItemFieldSingleSelectValue{name}} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title state author{login} repository{nameWithOwner}}}}}}}}"
+	return "query($owner:String!,$number:Int!,$after:String){user(login:$owner){projectV2(number:$number){id public closed field(name:\"Status\"){... on ProjectV2SingleSelectField{id options{id name}}} items(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived afterIssues:fieldValueByName(name:\"After\"){... on ProjectV2ItemFieldTextValue{text}} harness:fieldValueByName(name:\"Harness\"){... on ProjectV2ItemFieldSingleSelectValue{name}} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title state author{login} repository{nameWithOwner}}}}}}}}"
 }
 
 fn schema(project json.Value, snapshot mut Snapshot) -> text {
@@ -153,7 +157,10 @@ fn parseCard(node json.Value, repository text) -> (Card, text) {
 	if parsed != json.Status.Ok || number <= 0 || (state != "OPEN" && state != "CLOSED") || stringField(content, "id") == "" || (status.Kind != json.Kind.Null && stringField(status, "name") == "") {
 		return Card{}, "incomplete board issue"
 	}
-	return Card{ Harness: stringField(member(node, "harness"), "name"), ID: stringField(node, "id"), IssueID: stringField(content, "id"), Number: number, Open: state == "OPEN", Status: stringField(status, "name"), Title: stringField(content, "title"), Author: stringField(member(content, "author"), "login")}, ""
+	let after = member(node, "afterIssues")
+	var deps = stringField(after, "text")
+	if after.Kind != json.Kind.Invalid && after.Kind != json.Kind.Null && member(after, "text").Kind != json.Kind.String{ deps = "invalid"}
+	return Card{ After: deps, Harness: stringField(member(node, "harness"), "name"), ID: stringField(node, "id"), IssueID: stringField(content, "id"), Number: number, Open: state == "OPEN", Status: stringField(status, "name"), Title: stringField(content, "title"), Author: stringField(member(content, "author"), "login")}, ""
 }
 
 fn Read(c Client) -> (Snapshot, text) {
@@ -195,7 +202,7 @@ fn Read(c Client) -> (Snapshot, text) {
 }
 
 fn Refresh(c Client, old Card, project text) -> (Card, text) {
-	let query = "query($id:ID!){node(id:$id){... on ProjectV2Item{id isArchived project{id} harness:fieldValueByName(name:\"Harness\"){... on ProjectV2ItemFieldSingleSelectValue{name}} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title body state lastEditedAt author{login} editor{login} repository{nameWithOwner}}}}}}"
+	let query = "query($id:ID!){node(id:$id){... on ProjectV2Item{id isArchived project{id} afterIssues:fieldValueByName(name:\"After\"){... on ProjectV2ItemFieldTextValue{text}} harness:fieldValueByName(name:\"Harness\"){... on ProjectV2ItemFieldSingleSelectValue{name}} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title body state lastEditedAt author{login} editor{login} repository{nameWithOwner}}}}}}"
 	let data, problem = request(c, query, "{\"id\":" + quoted(old.ID) + "}")
 	if problem != "" { return Card{}, problem}
 	let node = member(data, "node")

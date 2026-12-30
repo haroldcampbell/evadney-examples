@@ -1,12 +1,12 @@
 # ev-orchestrator
 
-Move an issue to **Queued** on your private GitHub project. `up` checks the board every 30 seconds. It starts one agent at a time, using Codex or Claude Code. It checks the issue’s repository, author and last editor again before launch, and says when it ignores an issue.
+Move an issue to **Queued** on your private GitHub project. `up` checks the board every 30 seconds. It starts at most one agent per pass, using Codex or Claude Code. Set `agents` from 1 (the default) to 7 for concurrent runs. It checks the issue’s repository, author and last editor again before launch, and says when it ignores an issue.
 
-The agent works in `worktrees/iN`, where N is the issue number. It leaves progress in `evadney-proj/.agents/tasks/iN-progress.md` and commit messages in `commits/REPOSITORY.txt`. After each run, `up` checks the three repositories, commits changes with messages, and records the outcome. It resumes the session until the task needs you or is ready to land. Moving a card back to Queued asks the agent to continue. Landing is manual.
+The agent works in `worktrees/iN`, where N is the issue number. It leaves progress in `evadney-proj/.agents/tasks/iN-progress.md` and commit messages in `commits/REPOSITORY.txt`. After each run, `up` checks the three repositories, commits changes with messages, and records the outcome. It resumes the session until the task needs you or is ready to land. Moving a card back to Queued asks the agent to continue. Merge the three branches into main when you are ready. For a Ready to land task with a recorded commit, `up` checks that every branch is clean and merged, removes the worktrees and marks the card Landed. The run history stays in the data folder.
 
 ## Setup
 
-Use a toolchain release that includes M91. Set up the three main repositories and the pinned release used by `wt.sh new`. Commit `.agents/orchestrator.json` and `.agents/guides/issue-kickoff.md` on the project’s `main` branch. Set the private board, repository, allowed accounts, executable paths, Codex version, model and effort there. The board needs Backlog, Queued, Working, Needs you, Ready to land and Landed.
+Use a toolchain release that includes M94. Set up the three main repositories and the pinned release used by `wt.sh new`. Commit `.agents/orchestrator.json` and `.agents/guides/issue-kickoff.md` on the project’s `main` branch. Set the private board, repository, allowed accounts, executable paths, Codex version, model and effort there. The board needs Backlog, Queued, Working, Needs you, Ready to land and Landed.
 
 Codex is the default. To enable Claude Code, add a `claude` object with the same four keys as `codex` (`executable`, `checkedVersion`, `model`, `effort`). The Claude Code version used to specify the launch settings is `2.1.345`. Set `harness` to `"Claude"` to make it the default. A board single-select field named **Harness** can select **Codex** or **Claude** for an individual issue. The first run fixes the task’s harness for subsequent runs.
 
@@ -24,7 +24,7 @@ ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb check-sandbo
 ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb up
 ```
 
-Repeat the sandbox check for each Codex version. It tries each way out without the sandbox, then inside it: writing outside the session folder, moving another branch, approving on a throwaway panel, reading the keychain, the GitHub sign-in and another process, and starting a program outside. It adds a dummy keychain item, a launchctl job and a windowless app, and removes them. It exits 1 if a way out that must be blocked is open. Run it from a terminal, not from an agent.
+Repeat the sandbox check for each new version of Codex or Claude Code. `--harness Codex` or `--harness Claude` checks only one. It tries each way out without the sandbox, then inside it: writing outside the session folder, moving another branch, approving on a throwaway panel, reading the keychain, the GitHub sign-in and another process, and starting a program outside. It adds a dummy keychain item, a launchctl job and a windowless app, and removes them. For Claude Code this takes one short model run with the same arguments as a task, and also tries its file tools and asking to leave the sandbox. The check judges by the files and events left behind, not by what the model says. It exits 1 if a way out that must be blocked is open, and says “inconclusive” if one wasn’t tried. Run it from a terminal, not from an agent.
 
 A Codex agent can read the arguments and environment of your other programs, and it has network access. Don't export keys in a terminal while agents run.
 
@@ -36,7 +36,11 @@ A crash, a two-hour timeout, 100 MiB of output or 15 minutes of silence counts a
 
 A lost session gets a fresh kickoff from the original prompt. If a resume failed to deliver your answer, the next turn in the new session receives your original words. During a GitHub rate limit, local answers and silence checks continue. Each GitHub cooldown is capped at one hour. The data folder stores the GitHub deadline in `github.retry` and each run’s failure class and Unix-millisecond retry deadline in `NNN.result.json`.
 
-For stand-in testing, `limits` accepts positive integers for `runMS`, `outputBytes`, `silenceMS`, `retryMS` and `transientMS`. The last two set the initial backoffs. The optional integer settings `agents` (1–7) and `memoryGB` (default 4) are reserved for scheduling in part 2.
+For stand-in testing, `limits` accepts positive integers for `runMS`, `outputBytes`, `silenceMS`, `retryMS` and `transientMS`. The last two set the initial backoffs. For a loopback stand-in board, `limits.availableBytes` supplies a memory reading in bytes. Use -1 for an unavailable reading.
+
+Continuations take priority over new tasks. A retry or a task that needs you leaves its slot free. Before each start, `up` checks available memory against `memoryGB` (default 4 GiB). If memory is low or unknown, running agents continue and new work waits. The optional board text field **After** accepts comma-separated issue numbers, optionally prefixed with `#`. List only issues on the board. A queued task waits until those cards are Landed.
+
+Put `{{HEAVY}}` before each build, test suite or qualification in the kickoff guide. It expands to a shell-quoted command prefix ending in `--`, including the data path when customized. Build the artifact in the main examples checkout first. A maintainer can also invoke `heavy -- COMMAND [ARG ...]` from outside a task. Waiting and running commands hold the run lock, so they do not trigger the silence timer. The command gets only `PATH`, `HOME`, `USER`, `LANG`, `TMPDIR` and `EV_CAPABILITIES`. To set another variable, use `heavy -- env NAME=value COMMAND`. M94 limits a foreground child to 30 minutes. On TERM, INT or HUP the runner cleans up its child process group. SIGKILL releases the wrapper’s locks immediately and can leave an already-running child alive.
 
 ## Approve, answer and stop
 
@@ -63,7 +67,7 @@ ev run build/ev-orchestrator.evb status --json
 ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb serve
 ```
 
-Open http://127.0.0.1:8765/ for the screen. Use `--port N` for another port. Status and the screen include unrecorded jobs as Working. Both discover the nearest folder containing `evadney-proj`. Pass `--root DIR` to choose a different one.
+Open http://127.0.0.1:8765/ for the screen. Use `--port N` for another port. Status, JSON and the screen show unrecorded jobs under Working. Waiting lists the reason and retry time when known. The panel starts the server with `--with-parent` so it exits when the extension host ends. Both discover the nearest folder containing `evadney-proj`. Pass `--root DIR` to choose a different one.
 
 ## VS Code
 

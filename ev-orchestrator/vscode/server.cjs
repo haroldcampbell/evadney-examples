@@ -77,7 +77,7 @@ function operations({ root, executable, storage, environment = process.env }) {
       const port = await freePort();
       const url = `http://127.0.0.1:${port}/`;
       const child = childProcess.spawn(executable,
-        ['run', artifact, '--', 'serve', '--root', root, '--port', String(port)], {
+        ['run', artifact, '--', 'serve', '--with-parent', '--root', root, '--port', String(port)], {
           cwd: root, env: { ...environment, EV_CAPABILITIES: 'network,process.exec' }, shell: false,
           stdio: ['ignore', 'pipe', 'pipe']
         });

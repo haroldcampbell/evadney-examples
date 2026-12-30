@@ -58,6 +58,7 @@ fn Next(f Facts) -> Action{
 	}
 	if f.Unrecorded{ return Action{ Kind: "record"}}
 	if f.Runs == 0 {
+		if f.Card == "Landed" { return Action{ Kind: "wait"}}
 		if f.Card == "Needs you" && f.StartProblem != "" { return Action{ Kind: "wait", Reason: f.StartProblem}}
 		if f.Card == "Queued" && f.Open && f.Allowed && ! f.Busy{ return Action{ Kind: "start"}}
 		if f.Card == "Queued" || f.Card == "Backlog" || (f.Card == "" && ! f.Listed) { return Action{ Kind: "wait"}}

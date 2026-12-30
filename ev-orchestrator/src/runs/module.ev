@@ -95,7 +95,7 @@ fn quoted(value text) -> text {
 	return encoded
 }
 
-fn claudeArgs(config settings.Config, root text, data text, session text, thread text, prompt text) -> [] text {
+fn ClaudeArguments(config settings.Config, root text, data text, session text, thread text, prompt text) -> [] text {
 	var denied = quoted(data)
 	let repos = settings.Repositories()
 	let parents = [] text { root, session}
@@ -110,6 +110,18 @@ fn claudeArgs(config settings.Config, root text, data text, session text, thread
 	if thread != "" { args = append(args, "--resume"); args = append(args, thread)}
 	args = append(args, "--")
 	return append(args, prompt)
+}
+
+fn ShellQuote(value text) -> text {
+	let escaped, ok = text.Replace(value, "'", "'\"'\"'", 65536)
+	return "'" + escaped + "'"
+}
+
+fn ClaudeEnv(config settings.Config, directory text, file text) -> ([] text, text) {
+	let scratch = path.Join(directory, "scratch")
+	var env = AgentEnv(config, directory)
+	if fs.Publish(file, [] byte("export TMPDIR=" + ShellQuote(scratch) + "\n"), true) != fs.Status.Ok{ return env, "could not write Claude environment file"}
+	return append(env, "CLAUDE_ENV_FILE=" + file, "CLAUDE_CODE_TMPDIR=" + scratch, "DISABLE_AUTOUPDATER=1", "BASH_DEFAULT_TIMEOUT_MS=1800000", "BASH_MAX_TIMEOUT_MS=1800000"), ""
 }
 
 fn Launch(grant authority.Capability, config settings.Config, harness text, root text, data text, directory text, folder text, thread text, prompt text) -> text {
@@ -127,13 +139,10 @@ fn Launch(grant authority.Capability, config settings.Config, harness text, root
 	var exe = config.Codex
 	if harness == "Claude" {
 		exe = config.Claude.Executable
-		args = claudeArgs(config, root, data, directory, thread, prompt)
-		let scratch = path.Join(directory, "scratch")
-		let escaped, status = text.Replace(scratch, "'", "'\"'\"'", 65536)
-		if status != text.EditStatus.Ok || fs.Publish(folder + ".env", [] byte("export TMPDIR='" + escaped + "'\n"), true) != fs.Status.Ok{ return "could not write Claude environment file"}
-		env = append(env, "CLAUDE_ENV_FILE=" + folder + ".env")
-		env = append(env, "CLAUDE_CODE_TMPDIR=" + scratch)
-		env = append(env, "DISABLE_AUTOUPDATER=1")
+		args = ClaudeArguments(config, root, data, directory, thread, prompt)
+		var wrong = ""
+		env, wrong = ClaudeEnv(config, directory, folder + ".env")
+		if wrong != "" { return wrong}
 	}
 	let started = process.Launch(grant, process.Job{ Folder: folder, Executable: exe, Directory: directory, Args: args, Environment: env, LimitMS: config.RunMS, OutputBytes: config.OutputBytes})
 	if started != process.JobStart.Started{ return "could not launch " + harness}

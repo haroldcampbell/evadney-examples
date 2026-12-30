@@ -1,5 +1,6 @@
 module up
 use board
+use heavy
 use commits
 use decisions
 use decide
@@ -331,6 +332,7 @@ fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason tex
 		let checked, invalid = board.Refresh(c, t.Card, snapshot.Project)
 		if invalid != "" { return false, "GitHub recheck: " + invalid}
 		fresh = checked
+		if t.Number == 0 && fresh.After != t.Card.After{ return false, ""}
 		if fresh.ID == "" || ! fresh.Open || fresh.Status != t.Card.Status{ return false, ""}
 		if ! board.Allowed(c, fresh.Author) || ! board.Allowed(c, fresh.Editor) { return false, ignored()}
 	} else if t.Number == 0 || (t.Facts.Answer == "" && t.Facts.Approval == "") { return false, ""}
@@ -342,13 +344,19 @@ fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason tex
 	if version != "" { return false, version}
 	let thread = newestThread(t.Folder, t.Number)
 	var prompt = reason
+	var pinned = ""
 	if thread == "" && t.Number > 0 {
 		let kickoff, status = fs.ReadText(runs.Folder(t.Folder, 1) + ".prompt", 49152)
 		if status != fs.ReadStatus.Ok{ return false, "could not read kickoff"}; prompt = kickoff
 	} else if thread == "" {
-		let release, resolved = fs.ResolvePath(path.Join(root, "evadney-lang/release/current"))
+		var releaseRoot = root
+		let session, found = fs.Metadata(t.Session)
+		if found == fs.Status.Ok{ releaseRoot = t.Session}
+		let release, resolved = fs.ResolvePath(path.Join(releaseRoot, "evadney-lang/release/current"))
+		pinned = path.Base(release)
 		if resolved != fs.Status.Ok{ return false, "could not resolve pinned release"}
 		var values = make(map[text] text)
+		if text.Contains(c.Config.Kickoff, "{{HEAVY}}") { let prefix, bad = heavy.Prefix(root, release, path.Dir(path.Dir(t.Folder)), Data()); if bad != "" { return false, bad}; values["HEAVY"] = prefix}
 		values["NAME"] = t.Name
 		values["ISSUE"] = text.FormatI64(fresh.Number)
 		values["TITLE"] = fresh.Title
@@ -365,7 +373,7 @@ fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason tex
 			let script = path.Join(root, "evadney-proj/.agents/wt.sh")
 			let physical, resolved = fs.ResolvePath(script)
 			if resolved != fs.Status.Ok || physical != script { return false, "expected wt.sh in the main checkout"}
-			let out, problem = command(c, "/bin/sh", [] text { script, "new", t.Name})
+			let out, problem = command(c, "/bin/sh", [] text { script, "new", t.Name, pinned})
 			if problem != "" { return false, "wt.sh new failed"}
 			runs.Boundary("worktree")
 		}
@@ -452,7 +460,7 @@ fn problems(previous text, message text) -> text {
 fn priority(t Task) -> i64 {
 	if t.Facts.Live && decide.Next(t.Facts).Kind == "stop" { return 0}
 	if t.Facts.Live || t.Facts.Unrecorded{ return 1}
-	if t.Card.Status != "Queued" { return 2}
+	if t.Number > 0 || t.Card.Status != "Queued" { return 2}
 	return 3
 }
 
@@ -474,7 +482,7 @@ fn saveStartProblem(folder text, failure text) -> text {
 	if parent != "" { return parent}
 	let dir = runs.PrivateDir(folder)
 	if dir != "" { return dir}
-	if fs.Publish(path.Join(folder, "start.problem"), [] byte(failure), true) != fs.Status.Ok{ return "could not save start problem"}
+	if fs.Publish(path.Join(folder, "start.problem"), [] byte(failure), true) != fs.Status.Ok || fs.Publish(path.Join(folder, "board.status"), [] byte("Needs you"), true) != fs.Status.Ok{ return "could not save start problem"}
 	return ""
 }
 
@@ -537,6 +545,16 @@ fn silence(c board.Client, t Task, watches mut Watches, poll i64) -> (bool, text
 	return true, ""
 }
 
+fn saveWaiting(t Task, reason text, deadline i64) -> text {
+	let dir = runs.PrivateDir(t.Folder)
+	if dir != "" { return dir}
+	if t.Number == 0 && t.Card.ID != "" && fs.Publish(path.Join(t.Folder, "board.status"), [] byte(t.Card.Status), true) != fs.Status.Ok{ return "could not save waiting status"}
+	let body, ok = json.Emit(json.Value{ Kind: json.Kind.Object, Names: [] text { "reason", "retryAtMS", "run"},
+		Values: [] json.Value{ runs.String(reason), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(deadline)}, json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(t.Number)}}}, json.DefaultLimits())
+	if ok != json.Status.Ok || fs.Publish(path.Join(t.Folder, "waiting.json"), [] byte(body), true) != fs.Status.Ok{ return "could not record waiting reason"}
+	return ""
+}
+
 fn pass(c board.Client, root text, data text, paused text, startup bool, watches mut Watches, poll i64) -> (i64, text) {
 	var wakeAt i64 = 0
 	let stopProblem = decisions.RecoverStops(c.Exec, data)
@@ -553,13 +571,18 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 	for var phase = 0; phase < 4; phase ++ {
 		for var i = 0; i < len(observed); i ++ { if priority(observed[i]) == phase { tasks = append(tasks, observed[i])}}
 	}
+	var byNumber = make(map[i64] Task)
+	for var i = 0; i < len(tasks); i ++ { byNumber[tasks[i].Card.Number] = tasks[i]}
+	var launched = false
+	var continuationPending = false
 	var live i64 = 0
 	for var i = 0; i < len(tasks); i ++ { if tasks[i].Facts.Live{ live ++}}
 	for var i = 0; i < len(tasks); i ++ {
 		var t = tasks[i]
-		t.Facts.Busy = busy || live > 0
+		t.Facts.Busy = busy
 		if ! t.Facts.Busy && t.Facts.RetryAt > t.Facts.Now && (wakeAt == 0 || t.Facts.RetryAt < wakeAt) { wakeAt = t.Facts.RetryAt}
-		if t.Number > 0 {
+		let receipt, seenBefore = fs.Metadata(path.Join(t.Folder, "board.status"))
+		if t.Number > 0 || limited || seenBefore == fs.Status.Ok{
 			let file = path.Join(t.Folder, "board.status")
 			let last, status = fs.ReadText(file, 256)
 			if limited {
@@ -571,16 +594,28 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 				if t.Facts.Live && ! t.Facts.Stopped{ t.Facts.Card = "Working"}
 			} else if bad == "" {
 				var current = t.Card.Status
-				if ! t.Card.Open || t.Card.ID == "" { current = "Backlog"}
+				if(!t.Card.Open && t.Card.Status != "Landed") || t.Card.ID == "" { current = "Backlog"}
 				if last != current && fs.Publish(file, [] byte(current), true) != fs.Status.Ok{ problem = problems(problem, "could not record board status"); busy = true; t.Facts.Busy = true}
 			}
 		}
-		if decide.HandedOff(t.Facts.Progress) {
+		if decide.HandedOff(t.Facts.Progress) && t.Card.Status != "Landed" && t.Card.Status != "Ready to land" {
 			let changed, wrong = dirty(c, root, t.Name)
 			if wrong != "" { t.Facts.Failure = wrong}
 			t.Facts.Dirty = changed
 		}
 		var action = decide.Next(t.Facts)
+		// Once a removal has begun, the progress file may be gone.
+		let removing, begun = fs.Metadata(path.Join(t.Folder, "removing"))
+		if bad == "" && t.Card.Status == "Ready to land" && t.Number > 0 && (action.Kind == "Ready to land" || (begun == fs.Status.Ok && action.Kind != "continue" && ! t.Facts.Live && ! t.Facts.Unrecorded)) {
+			let landed, why = land(c, root, t)
+			if why != "" { problem = problems(problem, t.Name + ": " + why)}
+			if landed {
+				let moved = move(c, snapshot, t, "Landed", "")
+				problem = problems(problem, moved)
+				if moved == "" && fs.Publish(path.Join(t.Folder, "board.status"), [] byte("Landed"), true) != fs.Status.Ok{ problem = problems(problem, "could not record Landed")}
+			}
+			continue
+		}
 		if t.Facts.Live && action.Kind != "stop" {
 			let quiet, badWatch = silence(c, t, mut watches, poll)
 			if badWatch != "" { problem = problems(problem, badWatch)}
@@ -588,6 +623,31 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 		}
 		var issue = ""
 		if t.Card.Status == "Queued" && t.Card.Open && t.Number == 0 && ! t.Facts.Allowed{ problem = problems(problem, t.Name + ": " + ignored())}
+		var waiting = ""
+		var deadline i64 = 0
+		if bad == "" && paused == "" && unknown == "" && t.Number == 0 && t.Card.Status == "Queued" && t.Card.Open && t.Facts.Allowed{
+			let reason, invalid = dependencies(t.Card, byNumber)
+			waiting = reason
+			if invalid != "" { issue = saveStartProblem(t.Folder, invalid); action = decide.Action{ Kind: "Needs you", Reason: invalid}; waiting = ""}
+		}
+		if action.Kind == "wait" && t.Facts.RetryAt > t.Facts.Now && action.Reason != "" { waiting = "Retry: " + action.Reason; deadline = t.Facts.RetryAt}
+		if limited && ! t.Facts.Live && ! t.Facts.Unrecorded && (t.Facts.Card == "Working" || t.Facts.Card == "Queued") && t.Facts.Answer == "" && t.Facts.Approval == "" && waiting == "" {
+			waiting = "GitHub rate limit"
+			deadline = board.RetryAt(c)
+		}
+		if waiting == "" && (action.Kind == "start" || action.Kind == "continue") {
+			if live >= c.Config.Agents{ waiting = "All agents busy"} else if launched || (t.Number == 0 && continuationPending) { waiting = "Next scheduling pass"} else {
+				let bytes, known = memory(c.Config)
+				if ! known { waiting = "Available memory unknown"} else if bytes < c.Config.MemoryGB * 1073741824 { waiting = "Below memory limit"}
+			}
+		}
+		let waitingFile = path.Join(t.Folder, "waiting.json")
+		if waiting != "" {
+			problem = problems(problem, saveWaiting(t, waiting, deadline))
+			continue
+		}
+		let cleared = fs.Remove(waitingFile)
+		if cleared != fs.Status.Ok && cleared != fs.Status.Missing{ problem = problems(problem, "could not clear waiting reason")}
 		if action.Kind == "wait" { continue}
 		if action.Kind == "stop" {
 			let stopped = process.StopJob(c.Exec, runs.Folder(t.Folder, t.Number), 8000)
@@ -600,18 +660,24 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 			if issue == "" { issue = record(c, root, t)}
 			if issue == "" {
 				let result, invalid = readResult(runs.Folder(t.Folder, t.Number))
-				if invalid != "" || key(result, "next") == "continue" { busy = true}
+				if invalid != "" { busy = true} else if key(result, "next") == "continue" { continuationPending = true}
 				if wakeAt == 0 || wakeAt > time.NowMS() + 1000 { wakeAt = time.NowMS() + 1000}; cli.Out(t.Name + " recorded run " + text.FormatI64(t.Number) + "\n")}
 		} else if action.Kind == "start" || action.Kind == "continue" {
 			let started, failure = start(c, root, snapshot, t, action.Reason)
 			if failure != "" {
 				if text.HasPrefix(failure, "harness version:") { problem = problems(problem, t.Name + ": " + failure); continue}
 				if failure == ignored() { problem = problems(problem, t.Name + ": " + failure); continue}
-				if text.HasPrefix(failure, "GitHub recheck:") { problem = problems(problem, t.Name + ": " + failure); busy = true; continue}
+				if text.HasPrefix(failure, "GitHub recheck:") {
+					problem = problems(problem, t.Name + ": " + failure)
+					let until = board.RetryAt(c)
+					if until > 0 { problem = problems(problem, saveWaiting(t, "GitHub rate limit", until))}
+					busy = true
+					continue
+				}
 				if t.Number == 0 { issue = saveStartProblem(t.Folder, failure)}
 				if issue == "" { issue = move(c, snapshot, t, "Needs you", failure)}
 			} else if started {
-				busy = true
+				launched = true; live ++
 				if t.Card.Status == "Working" { cli.Out(t.Name + " started run " + text.FormatI64(t.Number + 1) + "\n")}
 				if ! limited { issue = move(c, snapshot, t, "Working", "")}
 			}
@@ -635,12 +701,18 @@ fn decisionCount(data text) -> i64 {
 	return count
 }
 
+fn memory(config settings.Config) -> (i64, bool) {
+	if config.MemoryOverride{ return config.AvailableBytes, config.AvailableBytes >= 0}
+	return process.AvailableMemory()
+}
+
 fn runLocked(exec authority.Capability, network authority.Capability, root text, data text, poll i64, once bool) -> text {
 	var previous = ""
 	var config, invalid = settings.Load(exec, root)
 	if invalid != "" { return "fix settings on main: " + invalid}
 	var client = board.Client{ LimitFile: path.Join(data, "github.retry"), Config: config, Exec: exec, Network: network}
 	if config.Claude.Executable == "" { let version = versionProblem(client, "Codex"); if version != "" { return version}}
+	let heavy, status = fs.TryLock(path.Join(data, "heavy.lock")); if status == fs.Status.Ok{ fs.Unlock(heavy)} else if status != fs.Status.Occupied{ return "could not prepare shared heavy lock"}
 	var watches = Watches{ Runs: make(map[text] Watch)}
 	var startup = true
 	for {
@@ -701,4 +773,116 @@ fn Run(args[] text) -> text {
 	let result = runLocked(exec, network, absolute, dir, poll, once)
 	fs.Unlock(lock)
 	return result
+}
+
+fn prerequisites(value text) -> ([] i64, text) {
+	var numbers = [] i64 {}
+	if value == "" { return numbers, ""}
+	let parts, ok = text.Split(value, ",", 4096)
+	if ok != text.EditStatus.Ok{ return numbers, "invalid After"}
+	for var i = 0; i < len(parts); i ++ {
+		let token = parts[i]
+		for var j = 0; j < len(token); j ++ { if ! text.IsASCIIDigit(token[j]) && token[j] != ' ' && token[j] != '#' { return numbers, "invalid After"}}
+		var part = text.Trim(token)
+		if text.HasPrefix(part, "#") { part = text.Trim(part[1:])}
+		for var j = 0; j < len(part); j ++ { if ! text.IsASCIIDigit(part[j]) { return numbers, "invalid After"}}
+		let n, parsed = text.ParseI64(part)
+		if parsed != text.ParseI64Status.Ok || n <= 0 { return numbers, "invalid After"}
+		numbers = append(numbers, n)
+	}
+	return numbers, ""
+}
+
+// Positive entries enter a card and negative entries finish it. Using a
+// stack keeps a long chain independent of the VM call-depth limit.
+fn dependencies(card board.Card, tasks map[i64] Task) -> (text, text) {
+	var stack = [] i64 { card.Number}
+	var active = make(map[i64] bool)
+	var done = make(map[i64] bool)
+	var wait = ""
+	for len(stack) > 0 {
+		let n = stack[len(stack) - 1]
+		stack = stack[: len(stack) - 1]
+		if n < 0 { delete(active, 0 - n); done[0 - n] = true; continue}
+		if done[n]{ continue}
+		if active[n]{ return "", "After cycle at #" + text.FormatI64(n)}
+		active[n] = true
+		stack = append(stack, 0 - n)
+		let numbers, bad = prerequisites(tasks[n].Card.After)
+		if bad != "" { return "", bad}
+		for var i = 0; i < len(numbers); i ++ {
+			let other = tasks[numbers[i]]
+			let label = "#" + text.FormatI64(numbers[i])
+			if other.Card.ID == "" { return "", "After " + label + " is missing from the board"}
+			if other.Card.Status == "Landed" { continue}
+			if n == card.Number && wait == "" { wait = "After " + label + " is " + other.Card.Status}
+			if other.Number == 0 { stack = append(stack, numbers[i])}
+		}
+	}
+	return wait, ""
+}
+
+fn hasCommit(t Task) -> (bool, text) {
+	for var i = t.Number; i > 0; i -- {
+		let result, bad = readResult(runs.Folder(t.Folder, i))
+		if bad != "" { return false, bad}
+		let ids, found = json.Field(result, "commits")
+		for var j = 0; j < len(ids.Values); j ++ { if ids.Values[j].Kind == json.Kind.String && ids.Values[j].Scalar != "" { return true, ""}}
+	}
+	return false, ""
+}
+
+// The receipt is written after all three checks and before any removal.
+// wt.sh checks the surviving worktrees and branches again on every retry.
+fn land(c board.Client, root text, t Task) -> (bool, text) {
+	let marker = path.Join(t.Folder, "removing")
+	let receipt, marked = fs.Metadata(marker)
+	let resuming = marked == fs.Status.Ok
+	if ! resuming {
+		let recorded, bad = hasCommit(t)
+		if ! recorded || bad != "" { return false, bad}
+	}
+	let repos = settings.Repositories()
+	let session, found = fs.ResolvePath(t.Session)
+	if found != fs.Status.Missing && (found != fs.Status.Ok || session != t.Session) { return false, "unexpected worktree folder"}
+	var remaining = found == fs.Status.Ok
+	for var i = 0; i < len(repos); i ++ {
+		let work = path.Join(t.Session, repos[i])
+		let info, status = fs.Metadata(work)
+		if status == fs.Status.Missing && resuming {
+			let main = commits.Repo{ Work: path.Join(root, repos[i]), Git: path.Join(root, repos[i] + "/.git"), Env: settings.GitEnvironment(c.Config.Path)}
+			let refs, bad = commits.Git(c.Exec, main, [] text { "for-each-ref", "--format=%(refname)", "refs/heads/agent/" + t.Name})
+			if bad != "" { return false, bad}
+			if text.Trim(refs) != "" { remaining = true}
+			continue
+		}
+		let repo, bad = commits.Locate(root, t.Name, repos[i], c.Config.Path)
+		if bad != "" { return false, bad}
+		let link, read = fs.ReadText(path.Join(work, ".git"), 8192)
+		if read != fs.ReadStatus.Ok || text.Trim(link) != "gitdir: " + repo.Git{ return false, "unexpected .git file for " + work}
+		let changed, invalid = commits.Dirty(c.Exec, repo)
+		if changed || invalid != "" { return false, invalid}
+		let missing, problem = commits.Git(c.Exec, repo, [] text { "rev-list", "--count", "refs/heads/main.." + repo.Branch})
+		if problem != "" || text.Trim(missing) != "0" { return false, problem}
+	}
+	if ! remaining { return resuming, ""}
+	let script = path.Join(root, "evadney-proj/.agents/wt.sh")
+	let real, resolved = fs.ResolvePath(script)
+	if resolved != fs.Status.Ok || real != script { return false, "expected main checkout wt.sh"}
+	let indirect = [] text { "logs", "evadney-lang/release"}
+	for var i = 0; i < len(indirect); i ++ { let dir, status = fs.Metadata(path.Join(t.Session, indirect[i])); if status == fs.Status.Ok && dir.Kind != fs.Kind.Directory{ return false, "unexpected folder: " + indirect[i]}}
+	if ! resuming && fs.Publish(marker, [] byte("removing"), false) != fs.Status.Ok{ return false, "could not record removal"}
+	let dirs = [] text { path.Join(t.Session, "scratch"), path.Join(t.Session, "commits")}
+	for var i = 0; i < len(dirs); i ++ {
+		let info, status = fs.Metadata(dirs[i])
+		if status != fs.Status.Missing && (status != fs.Status.Ok || info.Kind != fs.Kind.Directory) { return false, "expected a directory at " + dirs[i]}
+	}
+	let out, failed = command(c, "/bin/rm", [] text { "-rf", dirs[0], dirs[1]})
+	if failed != "" { return false, failed}
+	let claude = path.Join(t.Session, ".claude")
+	let info, status = fs.Metadata(claude)
+	if status == fs.Status.Ok && info.Kind == fs.Kind.Directory{ let entries, listed = fs.ListDirectory(claude, 1); if listed == fs.Status.Ok && len(entries) == 0 { if fs.Remove(claude) != fs.Status.Ok{ return false, "could not remove empty .claude"}}}
+	let r = process.Run(c.Exec, process.Request{ Executable: "/bin/sh", Directory: "/", Args: [] text { script, "remove", t.Name}, Environment: settings.GitEnvironment(c.Config.Path), TimeoutMS: 30000, Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Capture, StderrBytes: 8192})
+	if r.Outcome != process.Outcome.Exited || r.ExitCode != 0 { return false, "wt.sh remove: " + text.Trim(text(r.Stderr))}
+	return true, ""
 }

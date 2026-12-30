@@ -60,6 +60,7 @@ fn itemText(item model.Item, number i64) -> text {
 	result += "      Question: " + Terminal(item.Question) + "\n"
 	result += "      Updated: " + Terminal(item.Updated) + "\n"
 	if item.Reason != "" { result += "      Reason: " + Terminal(item.Reason) + "\n"}
+	if item.RetryAtMS > 0 { result += "      Next try (Unix ms): " + text.FormatI64(item.RetryAtMS) + "\n"}
 	return result
 }
 
@@ -76,6 +77,7 @@ fn section(name text, items[] model.Item, numbered bool) -> text {
 fn Text(report model.Report) -> text {
 	var result text = section("NEEDS YOU", report.NeedsYou, true) + "\n"
 	result += section("WORKING", report.Working, false) + "\n"
+	result += section("WAITING", report.Waiting, false) + "\n"
 	result += section("READY TO LAND", report.ReadyToLand, false) + "\n"
 	result += section("LANDED", report.Landed, false) + "\n"
 	result += "Working includes progress files and runs awaiting a result.\n"
@@ -91,6 +93,7 @@ fn itemJSON(item model.Item) -> json.Value{
 		Names: [] text { "agent", "status", "milestone", "question", "updated", "reason"},
 		Values: [] json.Value{ jsonString(item.Agent), jsonString(item.Status), jsonString(item.Milestone),
 			jsonString(item.Question), jsonString(item.Updated), jsonString(item.Reason)}}
+	if item.RetryAtMS > 0 { v.Names = append(v.Names, "retryAtMS"); v.Values = append(v.Values, json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(item.RetryAtMS)})}
 	if item.Run > 0 {
 		var files = [] json.Value{}
 		let names, ok = text.Split(item.Changed, "\n", 512); for var i = 0; i < len(names); i ++ { if names[i] != "" { files = append(files, jsonString(names[i]))}}
@@ -110,9 +113,9 @@ fn itemsJSON(items[] model.Item) -> json.Value{
 
 fn JSON(report model.Report) -> (text, bool) {
 	let root json.Value = json.Value{ Kind: json.Kind.Object,
-		Names: [] text { "schema", "needsYou", "working", "readyToLand", "landed"},
+		Names: [] text { "schema", "needsYou", "working", "waiting", "readyToLand", "landed"},
 		Values: [] json.Value{ json.Value{ Kind: json.Kind.Number, Scalar: "1"}, itemsJSON(report.NeedsYou),
-			itemsJSON(report.Working), itemsJSON(report.ReadyToLand), itemsJSON(report.Landed)}}
+			itemsJSON(report.Working), itemsJSON(report.Waiting), itemsJSON(report.ReadyToLand), itemsJSON(report.Landed)}}
 	let output, status = json.Emit(root, json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 16})
 	return safeJSON(output), status == json.Status.Ok
 }

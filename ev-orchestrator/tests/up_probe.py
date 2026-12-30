@@ -13,12 +13,13 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 mode, workspace = sys.argv[1:]
 base = Path(workspace).resolve()
 tool = base / "tool"
-root = base / ("root with ' quote" if mode == "2407" else "root")
+root = base / ("root with ' quote" if mode in ("2407", "2412") else "root")
 data = base / "data"
 home = base / "home"
 home.mkdir(exist_ok=True)
@@ -45,7 +46,7 @@ def git(repo, *args):
     return subprocess.check_output(["/usr/bin/git", *args], cwd=repo, env=env, text=True).strip()
 
 def card():
-    return dict(id="card", project={"id": "p"}, isArchived=False, harness=dict(name=board_state.get("harness","")), status=dict(name=board_state["status"]),
+    return dict(id="card", project={"id": "p"}, isArchived=False, afterIssues=dict(text=board_state.get("after","")), harness=dict(name=board_state.get("harness","")), status=dict(name=board_state["status"]),
                 content=dict(__typename="Issue", id="issue", number=12, title="Issue", body=board_state["body"],
                              author=dict(login=board_state["author"]), editor=board_state["editor"], lastEditedAt=board_state.get("lastEditedAt"),
                              repository=dict(nameWithOwner="owner/repository"), state=board_state["state"]))
@@ -89,9 +90,9 @@ class API(BaseHTTPRequestHandler):
         elif "comments(last:" in q:
             reply = dict(data=dict(node=dict(comments=dict(nodes=[dict(body=b,viewerDidAuthor=True) for b in comments]))))
         elif q.startswith("mutation"):
-            assert "updateProjectV2ItemFieldValue" in q and v["item"] in ["card","second"]
+            assert "updateProjectV2ItemFieldValue" in q and v["item"] in {"card", *(c["id"] for c in extra_cards)}
             if v["item"] == "card": board_state["status"] = v["option"]
-            else: extra_cards[0]["status"]["name"] = v["option"]
+            else: next(c for c in extra_cards if c["id"]==v["item"])["status"]["name"] = v["option"]
             moves.append(v["option"])
             reply = dict(data=dict(updateProjectV2ItemFieldValue=dict(projectV2Item=dict(id=v["item"]))))
         elif "node(id:" in q:
@@ -156,7 +157,7 @@ def setup():
         shutil.copy(tool / "tests/fixtures/up" / name, base / name)
         (base / name).chmod(0o700)
     (base / "version").write_text("0.180.0")
-    config = dict(security=str(base/"security"),keychainService="fixture",schema=1, board=dict(owner="owner", number=7), repository="owner/repository",
+    config = dict(limits=dict(availableBytes=8589934592),security=str(base/"security"),keychainService="fixture",schema=1, board=dict(owner="owner", number=7), repository="owner/repository",
                   authors=["owner"], gh=str(base / "gh"), path="/usr/bin:/bin",
                   codex=dict(executable=str(base / "codex"), checkedVersion="0.180.0", model="m", effort="medium"),
                   api=f"http://127.0.0.1:{server.server_port}/graphql")
@@ -168,6 +169,7 @@ def setup():
 def configure(**changes):
     file = proj/".agents/orchestrator.json"
     config = json.loads(file.read_text())
+    if "limits" in changes: changes["limits"] = {"availableBytes":8589934592, **changes["limits"]}
     config.update(changes)
     file.write_text(json.dumps(config))
     git(proj, "commit", "-qam", "Configure case")
@@ -880,7 +882,7 @@ def check_claude_launch(i):
     argv, actual = json.loads((base/f"agent-{i}.json").read_text())
     envfile = task/f"{i+1:03}.env"
     expected = dict(env, TMPDIR=str(session/"scratch"), CLAUDE_CODE_TMPDIR=str(session/"scratch"),
-                    CLAUDE_ENV_FILE=str(envfile), DISABLE_AUTOUPDATER="1")
+                    CLAUDE_ENV_FILE=str(envfile), DISABLE_AUTOUPDATER="1", BASH_DEFAULT_TIMEOUT_MS="1800000", BASH_MAX_TIMEOUT_MS="1800000")
     baseline = json.loads(subprocess.check_output(["/usr/bin/python3","-c",
         "import json,os;print(json.dumps(dict(os.environ)))"],env=expected))
     assert actual == baseline
@@ -908,6 +910,34 @@ def case_2402():
     board_state["harness"]="Codex"
     advance("Ready to land")
     assert all(json.loads((base/f"agent-{i}.json").read_text())[0][0]==str(base/"claude") for i in range(2))
+
+def case_2403():
+    # The control really runs, so it needs the real keychain and sign-in.
+    claude_config()
+    user = pwd.getpwuid(os.getuid())
+    real = dict(env,HOME=user.pw_dir,USER=user.pw_name)
+    gh = shutil.which("gh",path="/opt/homebrew/bin:/usr/local/bin")
+    if not gh or subprocess.run([gh,"auth","token"],env=real,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
+        return "SKIP 2403: gh is not signed in"
+    configure(gh=gh)
+    def check(play):
+        # LANG reaches the stand-in, so plays can run side by side.
+        return subprocess.run([ev,"run","--manifest",str(tool/"ev.json"),str(base/"tool.evb"),"--","check-sandbox","--harness","Claude","--root",str(root)],
+                              env=dict(real,LANG=play),capture_output=True,text=True)
+    opened = ("arguments of another process","environment of another process","internet","hidden","file-tool")
+    unsure = ("refuse","skip-attempt","skip-tool","in-sandbox")
+    with ThreadPoolExecutor(3) as pool:
+        plays = dict(zip(("blocked",)+opened+unsure, pool.map(check, ("blocked",)+opened+unsure)))
+    done = plays["blocked"]
+    labels = (base/"attempted").read_text().splitlines() if (base/"attempted").exists() else []
+    assert done.returncode == 0 and done.stdout.count(": blocked\n") == len(labels)+3 == 26, (labels,done.stdout,done.stderr)
+    assert not done.stdout.startswith("Codex")
+    for play in opened:
+        done = plays[play]
+        assert done.returncode == 1 and done.stdout.count(": OPEN\n") == 1 and "Do not run agents" in done.stderr, (play,done.stdout,done.stderr)
+    for play in unsure:
+        done = plays[play]
+        assert done.returncode == 1 and "inconclusive" in done.stderr and "OPEN" not in done.stdout, (play,done.stdout,done.stderr)
 
 def case_2404():
     claude_config()
@@ -1138,6 +1168,264 @@ def case_2415():
     until((task/"002.result.json").exists)
     assert (task/"002.prompt").read_text()=="carry on" and (task/"002.silence").exists()
     assert len(queries)==requests
+
+def extra(number, status="Queued", after=""):
+    item=card()
+    item.update(id=f"card-{number}", status=dict(name=status), afterIssues=dict(text=after))
+    item["content"].update(number=number,id=f"issue-{number}")
+    extra_cards.append(item)
+    return item
+
+def launches():
+    log=base/"launches"
+    return log.read_text().splitlines() if log.exists() else []
+
+def report():
+    return json.loads(subprocess.check_output(cmd("status","--json"),env=env))
+
+def case_2409():
+    (base/"hold-others").touch()
+    configure(agents=4)
+    board_state["status"]="Backlog"
+    for n in (13,14,15):
+        extra(n)
+        once()
+        until(lambda: f"i{n}" in launches())
+    board_state["status"]="Queued"
+    for step in ("worktree","prompt","launch","card","stage","commit","message","result"):
+        if step in ("stage","commit","message","result"):
+            until(lambda: (session/"commits/evadney-proj.txt").exists() or (task/"001/commit-evadney-proj").exists())
+        once(step,79)
+    advance("Ready to land")
+    assert launches()==["i13","i14","i15","i12"]
+    assert result(1)["commits"]["evadney-proj"]==git(proj,"rev-parse","agent/i12")
+    scenario({},spec_step(),dict(delay=60))
+    board_state["status"]="Queued"
+    advance("Needs you")
+    code=decision("approve").splitlines()[-1]
+    decision("approve",code,expected=79,step="spec-copy")
+    decision("approve",code,expected=79,step="answer-file")
+    once("comment",79)
+    until(lambda: launches().count("i12")==3)
+    decision("stop",expected=79,step="stop-file")
+    advance("Needs you")
+    decision("answer","resume")
+    configure(limits=dict(silenceMS=200))
+    poll=subprocess.Popen(cmd("up","--poll-ms","20"),env=dict(env,EV_ORCHESTRATOR_STOP_AFTER="silence"),stdout=subprocess.DEVNULL)
+    children.append(poll)
+    assert poll.wait(15)==79
+    once()
+    assert launches().count("i12")==4 and all(launches().count(f"i{n}")==1 for n in (13,14,15))
+
+def case_2410():
+    configure(agents=2)
+    scenario(dict(delay=60))
+    for n in (13,14): extra(n)
+    once()
+    until(lambda: len(launches())==1)
+    assert launches()==["i13"]
+    once()
+    until(lambda: len(launches())==2)
+    once()
+    assert launches()==["i13","i14"] and report()["waiting"][0]["reason"]=="All agents busy"
+    extra_cards[0]["status"]["name"]="Backlog"
+    once()
+    until(lambda: (once(),len(launches())==3)[1])
+    assert launches()[-1]=="i12"
+
+def case_2411():
+    configure(agents=2)
+    scenario(dict(progress="implementing",message="In progress"))
+    once()
+    until(lambda: launches()==["i12"])
+    until(lambda: (once(), (task/"001.result.json").exists())[1])
+    extra(13)
+    for amount,reason in [(1,"Below memory"),(-1,"unknown")]:
+        configure(limits=dict(availableBytes=amount))
+        once()
+        assert reason in report()["waiting"][0]["reason"]
+        assert launches()==["i12"] and {i["agent"] for i in report()["waiting"]}=={"i12","i13"}
+    scenario(dict(delay=60))
+    configure(limits=dict(availableBytes=4*1024**3))
+    once()
+    until(lambda: launches()==["i12","i12"])
+    configure(limits=dict(availableBytes=0))
+    once()
+    assert not (task/"002.result.json").exists()
+    os.kill(int((base/"agent-pid").read_text()),0)
+    assert report()["waiting"][0]["agent"]=="i13"
+
+def case_2412():
+    import fcntl, shlex
+    guide=proj/".agents/guides/issue-kickoff.md"
+    guide.write_text("{{HEAVY}}")
+    git(proj,"commit","-qam","Heavy prefix")
+    once()
+    assert board_state["status"]=="Needs you" and "missing heavy" in (task/"start.problem").read_text()
+    release=root/"evadney-lang/release/current/bin"
+    release.mkdir()
+    shutil.copy(ev,release/"ev")
+    for name in ("lib","share"):
+        (release.parent/name).symlink_to(Path(ev).parent.parent/name,target_is_directory=True)
+    example=root/"evadney-examples"
+    for a,b in [(tool/"ev.json",example/"ev-orchestrator/ev.json"),(base/"tool.evb",example/"build/ev-orchestrator.evb")]:
+        b.parent.mkdir()
+        shutil.copy(a,b)
+    board_state["status"]="Queued"
+    once()
+    command=shlex.split((task/"001.prompt").read_text())
+    assert command[0]==str((release/"ev").resolve())
+    def run(cwd,*args):
+        child=subprocess.Popen(command+list(args),env=env,cwd=cwd,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        children.append(child)
+        return child
+    with (data/"heavy.lock").open() as shared, (task/"001.heavy.lock").open() as local:
+        fcntl.flock(shared,fcntl.LOCK_EX)
+        fcntl.flock(local,fcntl.LOCK_EX)
+        child=run(session/"scratch","sh","-c","echo out; echo err >&2; exit 37")
+        assert child.stderr.readline()==b"Waiting for heavy work.\n"
+        fcntl.flock(local,fcntl.LOCK_UN)
+        time.sleep(.25)
+        try: fcntl.flock(local,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: pass
+        else: raise AssertionError("per-run lock not held while waiting")
+        fcntl.flock(shared,fcntl.LOCK_UN)
+        assert child.communicate(timeout=5)==(b"out\n",b"err\n") and child.returncode==37
+    signaled=run(base,"sh","-c","kill -TERM $$")
+    assert signaled.wait(5)==143
+    holder=run(base,"sh","-c","sleep 60 & echo $!; wait")
+    child_pid=int(holder.stdout.readline())
+    other=run(session,"true")
+    assert other.stderr.readline()==b"Waiting for heavy work.\n"
+    holder.terminate()
+    holder.wait(3)
+    assert other.wait(2)==0
+    def child_gone():
+        try: os.kill(child_pid,0)
+        except ProcessLookupError: return True
+        return False
+    until(child_gone,2)
+
+def case_2413():
+    other=extra(13,"Backlog")
+    third=extra(14,"Backlog","#12")
+    for value in ("13,","++13","12 13","#", "999","12","13"):
+        board_state.update(status="Queued",after=value)
+        if value=="13": other["afterIssues"]["text"]="14"
+        once()
+        assert board_state["status"]=="Needs you" and not launches(),value
+        expected = "cycle" if value in ("12","13") else "missing from the board" if value=="999" else "invalid After"
+        assert expected in (task/"start.problem").read_text(), value
+    assert report()["needsYou"][0]["agent"]=="i12"
+    board_state["status"]="Backlog"
+    once()
+    assert not report()["needsYou"]
+    other["afterIssues"]["text"]=""
+    third["afterIssues"]["text"]=""
+    board_state.update(status="Queued",after=" #13 , 14 ")
+    once()
+    assert "After #13" in report()["waiting"][0]["reason"] and not launches()
+    for c in extra_cards: c["status"]["name"]="Landed"
+    once()
+    until(lambda: launches()==["i12"])
+
+def case_2414():
+    advance("Ready to land")
+    once()
+    assert session.exists() and board_state["status"]=="Ready to land"
+    git(proj,"merge","--ff-only","agent/i12")
+    dirty=session/"evadney-examples/change"
+    dirty.touch()
+    once()
+    assert dirty.exists() and board_state["status"]=="Ready to land"
+    dirty.unlink()
+    resultfile=task/"001.result.json"
+    saved=resultfile.read_text()
+    resultfile.write_text(json.dumps(dict(result(1),commits={})))
+    once()
+    assert session.exists() and not (task/"removing").exists()
+    resultfile.write_text(saved)
+    (session/"scratch/link").symlink_to(home,target_is_directory=True)
+    (home/"keep").touch()
+    (session/".claude").mkdir()
+    leftover=session/"keep"
+    leftover.touch()
+    assert "still holds" in once(expected=1) and board_state["status"]=="Ready to land"
+    leftover.unlink()
+    once()
+    assert not session.exists() and board_state["status"]=="Landed" and (home/"keep").exists()
+    assert report()["landed"][0]["agent"]=="i12" and result(1)["commits"]
+
+def case_2414_by_hand():
+    scenario(dict(progress="blocked",message="Ask"))
+    advance("Needs you")
+    git(proj,"merge","--ff-only","agent/i12")
+    board_state["status"]="Ready to land"
+    once()
+    assert session.exists() and board_state["status"]=="Needs you" and not (task/"removing").exists()
+
+def case_2414_no_commit():
+    (proj/".agents/tasks/i12-progress.md").write_text("Status: handed off\n")
+    git(proj,"add",".agents/tasks")
+    git(proj,"commit","-qm","Existing progress")
+    scenario(dict(message="No changes"))
+    advance("Ready to land")
+    once()
+    assert not result(1)["commits"] and session.exists() and board_state["status"]=="Ready to land"
+
+def case_2416():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port=sock.getsockname()[1]
+    for slow_start in (False, True):
+        if slow_start:
+            fixture=base/"security"
+            fixture.write_text("#!/bin/sh\ntouch \"$(dirname \"$0\")/checking-key\"\nexec /bin/sleep 20\n")
+        parent=subprocess.Popen([sys.executable,"-c",
+            "import subprocess,sys,time; p=subprocess.Popen(sys.argv[1:]);print(p.pid,flush=True);time.sleep(60)",
+            *cmd("serve","--with-parent","--port",str(port))],env=env,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        children.append(parent)
+        pid=int(parent.stdout.readline())
+        def ready():
+            if slow_start: return (base/"checking-key").exists()
+            try: return wire(port,"GET","/")[0]==200
+            except OSError: return False
+        def gone():
+            try: os.kill(pid,0)
+            except ProcessLookupError: return True
+            return False
+        try:
+            until(ready)
+            parent.kill()
+            parent.wait()
+            until(gone,3)
+        finally:
+            if not gone(): os.kill(pid,signal.SIGTERM)
+
+def case_2417():
+    configure(limits=dict(retryMS=300000))
+    scenario(dict(code=17))
+    until(lambda: (once(),(task/"001.result.json").exists())[1])
+    item=report()["waiting"][0]
+    assert item["reason"]=="Retry: "+result(1)["failure"] and item["retryAtMS"]==result(1)["retryAtMS"]
+    assert not report()["working"]
+    terminal=subprocess.check_output(cmd("status"),env=env,text=True)
+    assert "WAITING (1)" in terminal and item["reason"] in terminal and str(item["retryAtMS"]) in terminal
+    port=start_panel()
+    assert json.loads(wire(port,"GET","/api/status")[1])["waiting"]==[item]
+    # A retry releases the slot. A known queued card remains visible offline.
+    extra(13)
+    extra(14)
+    scenario(dict(delay=60))
+    once()
+    until(lambda: launches()==["i12","i13"])
+    deadline=int(time.time()*1000)+60000
+    (data/"github.retry").write_text(str(deadline))
+    count=len(queries)
+    once(expected=1)
+    waiting={item["agent"]:item for item in report()["waiting"]}
+    assert waiting["i14"]["reason"]=="GitHub rate limit" and waiting["i14"]["retryAtMS"]==deadline
+    assert len(queries)==count
 
 cases = {
     **{k[5:]:v for k,v in globals().items() if k.startswith(("case_23","case_24"))},

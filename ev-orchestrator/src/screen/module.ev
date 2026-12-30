@@ -10,6 +10,7 @@ use std.cli
 use std.http
 use std.json
 use std.text
+use std.process
 use std.trace
 
 fn commonHeaders() -> [] http.Header{
@@ -164,7 +165,7 @@ fn decisionRoutes(grant authority.Capability, key hash.Digest, disabled text, ro
 	}
 }
 
-fn Serve(root text, port i64, dataDir text, inspect fn(text, text) -> (model.Report, text)) -> i32 {
+fn Serve(root text, port i64, dataDir text, parent i64, inspect fn(text, text) -> (model.Report, text)) -> i32 {
 	let network, allowed = authority.Request(trace.SystemScope.Network)
 	if ! allowed {
 		cli.Err("ev-orchestrator: network authority was not granted. Use ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb serve\n")
@@ -186,14 +187,16 @@ fn Serve(root text, port i64, dataDir text, inspect fn(text, text) -> (model.Rep
 	let grant, granted = authority.Request(trace.SystemScope.ProcessExec)
 	var key = hash.Digest{}
 	var disabled = "process.exec unavailable"
-	if granted { key, disabled = signing.LoadKey(grant, root)}
+	let stop = fn() -> bool { return parent > 0 && process.ParentID() != parent}
+	if granted { key, disabled = signing.LoadKey(grant, root, stop)}
+	if stop() { return 0}
 	if disabled != "" { cli.Err("Decisions are off: " + disabled + "\n")}
 	let handler = decisionRoutes(grant, key, disabled, root, dataDir, portText, routes)
 	let site = http.SiteRules{ Hosts: [] text { "127.0.0.1:" + portText, "localhost:" + portText}}
 	let served = http.Serve(network, http.Config{ Address: "127.0.0.1:" + portText,
 		MaxRequestBytes: 1048576, MaxResponseBytes: 1048576, MaxConcurrent: 64,
 		ReadTimeoutMS: 5000, WriteTimeoutMS: 30000, HandlerTimeoutMS: 15000,
-		ShutdownTimeoutMS: 2000}, secure(http.SameSiteOnly(site, handler)))
+		Stop: stop, ShutdownTimeoutMS: 1000}, secure(http.SameSiteOnly(site, handler)))
 	if served != http.Status.OK{
 		cli.Err("ev-orchestrator: server did not start or stopped with an error\n")
 		return 1
@@ -328,6 +331,7 @@ function itemCard(item, important, group) {
   article.append(heading);
   const asks = item.question && item.question !== 'nothing';
   if (asks) article.append(node('p', 'question', item.question));
+  if (item.retryAtMS) article.append(detail('Next try', new Date(item.retryAtMS).toLocaleString()));
   if (item.reason) article.append(detail('Reason', item.reason));
   article.append(detail('Status', item.status), milestone(item.milestone, item.agent));
   article.append(detail('Updated', item.updated));
@@ -365,6 +369,7 @@ function render(report) {
   fragment.append(
     group('NEEDS YOU', report.needsYou || [], true, false),
     group('Working', report.working || [], false, false),
+    group('Waiting', report.waiting || [], false, false),
     group('Ready to land', report.readyToLand || [], false, false),
     group('Landed', report.landed || [], false, true)
   );

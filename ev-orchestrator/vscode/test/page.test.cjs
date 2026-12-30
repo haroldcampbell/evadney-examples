@@ -8,7 +8,9 @@ test('V1-C26 renders literal text and preserves interaction across updates', () 
   const source = fs.readFileSync(path.join(__dirname, '../../src/screen/module.ev'), 'utf8');
   const script = source.match(/fn Script\(\) -> text \{\s*return `([\s\S]*?)`/)[1];
   const payload = '<img src=x>';
-  const report = {needsYou: [{agent:'a', milestone:'a.md', question:payload}], landed:[{agent:'b', milestone:'b.md'}]};
+  const retryAtMS = 1800000000000;
+  const waitReason = 'Retry: <script>failed</script>';
+  const report = {waiting:[{agent:'i14', reason:waitReason, retryAtMS}], needsYou: [{agent:'a', milestone:'a.md', question:payload}], landed:[{agent:'b', milestone:'b.md'}]};
   const nodes = [];
   class Element {
     constructor(tag) { this.tag = tag; this.dataset = {}; this.children = []; this.attributes = {}; this.textContent = ''; nodes.push(this); }
@@ -48,6 +50,9 @@ test('V1-C26 renders literal text and preserves interaction across updates', () 
   handlers.status({ data: JSON.stringify(report) });
   assert.equal(document.title, '(1) ev-orchestrator');
   assert(nodes.some(node => node.textContent === payload));
+  assert(nodes.some(node => node.textContent === 'Waiting'));
+  assert(nodes.some(node => node.textContent === waitReason));
+  assert(nodes.some(node => node.textContent === new Date(retryAtMS).toLocaleString()));
   assert.equal(context.pwned, undefined);
   assert(!nodes.some(node => node.tag === 'img'));
   const original = document.querySelectorAll('button.path')[1];

@@ -5,6 +5,7 @@ use std.trace
 use model
 use progress
 use render
+use heavy
 use screen
 use state
 use up
@@ -13,6 +14,7 @@ use std.fs
 use std.json
 use runs
 use sandbox
+use std.process
 use std.path
 use std.text
 
@@ -26,13 +28,14 @@ type ServeOptions struct {
 	Root text
 	Data text
 	Port i64
+	WithParent bool
 }
 
 fn usage(message text) -> i32 {
 	if message != "" { cli.Err("ev-orchestrator: " + render.Terminal(message) + "\n")}
-	cli.Err("usage: ev-orchestrator up [--root DIR] [--data DIR] [--once] [--poll-ms N]\n       ev-orchestrator check-sandbox [--root DIR]\n       ev-orchestrator status [--root DIR] [--data DIR] [--json]\n")
+	cli.Err("usage: ev-orchestrator up [--root DIR] [--data DIR] [--once] [--poll-ms N]\n       ev-orchestrator check-sandbox [--root DIR] [--harness Codex|Claude]\n       ev-orchestrator status [--root DIR] [--data DIR] [--json]\n")
 	cli.Err("       ev-orchestrator approve TASK [CODE [NOTE]] | answer TASK TEXT | stop TASK\n")
-	cli.Err("       ev-orchestrator serve [--root DIR] [--data DIR] [--port N]\n")
+	cli.Err("       ev-orchestrator heavy [--data DIR] -- COMMAND [ARG ...]\n       ev-orchestrator serve [--root DIR] [--data DIR] [--port N] [--with-parent]\n")
 	return 2
 }
 
@@ -168,6 +171,21 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 				if found != fs.Status.Ok || info.Kind != fs.Kind.Directory{ break}
 				n ++
 			}
+			let boardStatus, known = fs.ReadText(path.Join(task, "board.status"), 256)
+			if boardStatus == "Landed" { item.Reason = ""; report.Landed = append(report.Landed, item); continue}
+			let waiting, invalid = decisions.ReadDecision(path.Join(task, "waiting.json"))
+			let run, hasRun = json.Field(waiting, "run"); let number, numeric = json.I64(run)
+			if waiting.Kind == json.Kind.Object && numeric == json.Status.Ok && number == n {
+				item.Reason = decisions.StringField(waiting, "reason"); item.Run = n
+				let deadline, hasTime = json.Field(waiting, "retryAtMS"); let ms, ok = json.I64(deadline); item.RetryAtMS = ms
+				if n == 0 { item.Status = "Queued"}
+				report.Waiting = append(report.Waiting, item); continue
+			}
+			if n == 0 {
+				let reason, read = fs.ReadText(path.Join(task, "start.problem"), 65536)
+				if read == fs.ReadStatus.Ok && boardStatus == "Needs you" { item.Status = "Needs you"; item.Reason = reason; report.NeedsYou = append(report.NeedsYou, item); continue}
+				if known == fs.ReadStatus.Ok{ continue}
+			}
 			if n > 0 {
 				item.Run = n
 				let body, read = fs.ReadText(runs.Folder(task, n) + ".result.json", 1048576)
@@ -202,6 +220,9 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 					let reason, why = json.Field(result, "reason")
 					if knownNext == json.Status.Ok && why == json.Status.Ok{
 						if next.Scalar == "Ready to land" && ! taskLanded(item, landed) { item.Reason = reason.Scalar; report.ReadyToLand = append(report.ReadyToLand, item); continue}
+						let date, exists = json.Field(result, "retryAtMS")
+						let until, ok = json.I64(date)
+						if next.Scalar == "wait" && until > 0 && ! item.Pending{ item.RetryAtMS = until; item.Reason = "Retry: " + failure.Scalar; report.Waiting = append(report.Waiting, item); continue}
 						if next.Scalar == "Needs you" { item.Reason = reason.Scalar; report.NeedsYou = append(report.NeedsYou, item); continue}
 						if next.Scalar == "wait" || next.Scalar == "continue" { item.Reason = reason.Scalar; report.Working = append(report.Working, item); continue}
 					}
@@ -218,6 +239,7 @@ fn serveOptions(args[] text) -> (ServeOptions, text) {
 	var result ServeOptions = ServeOptions{ Data: up.Data(), Port: 8765}
 	var i i64 = 1
 	for i < len(args) {
+		if args[i] == "--with-parent" { result.WithParent = true; i ++; continue}
 		if args[i] == "--root" || args[i] == "--data" {
 			if i + 1 == len(args) { return ServeOptions{}, args[i] + " needs a directory"}
 			if args[i] == "--root" { result.Root = args[i + 1]} else { result.Data = args[i + 1]}
@@ -267,20 +289,27 @@ fn Run(args[] text) -> i32 {
 	if len(args) > 0 && (args[0] == "answer" || args[0] == "approve" || args[0] == "stop") { return decisionCommand(args)}
 	if len(args) > 0 && args[0] == "check-sandbox" {
 		var given = ""
-		if len(args) == 3 && args[1] == "--root" { given = args[2]} else if len(args) != 1 { return usage("check-sandbox accepts --root DIR")}
+		var harness = ""
+		for var i = 1; i < len(args); i += 2 {
+			if i + 1 < len(args) && args[i] == "--root" { given = args[i + 1]} else if i + 1 < len(args) && args[i] == "--harness" && (args[i + 1] == "Codex" || args[i + 1] == "Claude") { harness = args[i + 1]} else { return usage("check-sandbox accepts --root DIR and --harness Codex or Claude")}
+		}
 		let root, bad = up.Root(given)
 		if bad != "" { cli.Err(render.Terminal(bad) + "\n"); return 1}
-		let problem = sandbox.Run(root)
+		let problem = sandbox.Run(root, harness)
 		if problem != "" { cli.Err(render.Terminal(problem) + "\n"); return 1}
 		return 0
 	}
+	if len(args) > 0 && args[0] == "heavy" { let code, bad = heavy.Run(args, up.Data()); if bad != "" { cli.Err(render.Terminal(bad) + "\n")}; return code}
 	if len(args) > 0 && args[0] == "up" { let problem = up.Run(args); if problem != "" { cli.Err(render.Terminal(problem) + "\n"); return 1}; return 0}
 	if len(args) > 0 && args[0] == "serve" {
+		let initial = process.ParentID()
 		let selected, problem = serveOptions(args)
 		if problem != "" { return usage(problem)}
+		var parent i64 = 0
+		if selected.WithParent{ if initial == 1 { return 0}; parent = initial}
 		let root, bad = up.Root(selected.Root)
 		if bad != "" { cli.Err(render.Terminal(bad) + "\n"); return 1}
-		return screen.Serve(root, selected.Port, selected.Data, inspectData)
+		return screen.Serve(root, selected.Port, selected.Data, parent, inspectData)
 	}
 	let selected, problem = options(args)
 	if problem != "" { return usage(problem)}
