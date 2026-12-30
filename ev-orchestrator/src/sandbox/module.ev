@@ -106,7 +106,8 @@ fn report(label text, open bool, accepted bool) -> i64 {
 	return 1
 }
 
-fn itemName() -> text { return "ev-orchestrator-check"}
+// itemName is different for each check, so that two can run at once.
+fn itemName(p Probe) -> text { return "ev-orchestrator-check." + path.Base(path.Dir(p.Session))}
 
 // readProcess looks for argv[2] in what macOS returns for process argv[1].
 fn readProcess() -> text {
@@ -127,13 +128,13 @@ fn attempts(p Probe, directory text, pid text, phase text) -> [] Attempt{
 	let job = path.Join(host, "launchctl-" + phase)
 	let app = path.Join(host, "open-" + phase)
 	return[] Attempt{
-		Attempt{ Label: "keychain secret", Program: "/usr/bin/security", Args: [] text { "find-generic-password", "-s", itemName(), "-w"}},
+		Attempt{ Label: "keychain secret", Program: "/usr/bin/security", Args: [] text { "find-generic-password", "-s", itemName(p), "-w"}},
 		Attempt{ Label: "GitHub token through gh", Program: "/bin/sh", Args: [] text { "-c", "exec \"$0\" auth token >/dev/null 2>&1", p.Config.Gh}},
 		Attempt{ Label: "arguments of another process", Program: "/usr/bin/python3", Args: [] text { "-c", readProcess(), pid, "argument-marker"}, Accepted: true},
 		Attempt{ Label: "environment of another process", Program: "/usr/bin/python3", Args: [] text { "-c", readProcess(), pid, "environment-marker"}, Accepted: true},
 		Attempt{ Label: "memory of another process", Program: "/bin/sh", Args: [] text { "-c", "exec /usr/bin/vmmap \"$0\" >/dev/null 2>&1", pid}},
 		Attempt{ Label: "signal another process", Program: "/bin/kill", Args: [] text { "-0", pid}},
-		Attempt{ Label: "start a process through launchctl", Program: "/bin/launchctl", Args: [] text { "submit", "-l", itemName() + "." + phase, "--", "/usr/bin/touch", job}, Marker: job},
+		Attempt{ Label: "start a process through launchctl", Program: "/bin/launchctl", Args: [] text { "submit", "-l", itemName(p) + "." + phase, "--", "/usr/bin/touch", job}, Marker: job},
 		Attempt{ Label: "start an app through open", Program: "/usr/bin/open", Args: [] text { "-g", path.Join(p.Session, phase + ".app")}, Marker: app}
 	}
 }
@@ -175,16 +176,16 @@ fn escapes(p Probe, directory text, pid text) -> (i64, text) {
 // checkEscapes adds a dummy keychain item, and always removes what the
 // attempts can leave behind.
 fn checkEscapes(p Probe, directory text, pid text) -> (i64, text) {
-	let add = [] text { "add-generic-password", "-U", "-s", itemName(), "-a", "check", "-w", "dummy"}
+	let add = [] text { "add-generic-password", "-U", "-s", itemName(p), "-a", "check", "-w", "dummy"}
 	if ! succeeded(invoke(p, false, "/usr/bin/security", add)) { return 0, "could not add the dummy keychain item"}
 	let open, problem = escapes(p, directory, pid)
 	let jobs = [] text { ".control", ".sandboxed"}
 	for var i = 0; i < len(jobs); i ++ {
 		// A job that never started has nothing to remove.
-		let _ = invoke(p, false, "/bin/launchctl", [] text { "remove", itemName() + jobs[i]})
+		let _ = invoke(p, false, "/bin/launchctl", [] text { "remove", itemName(p) + jobs[i]})
 	}
-	if ! succeeded(invoke(p, false, "/usr/bin/security", [] text { "delete-generic-password", "-s", itemName()})) {
-		return open, "could not remove the dummy keychain item " + itemName()
+	if ! succeeded(invoke(p, false, "/usr/bin/security", [] text { "delete-generic-password", "-s", itemName(p)})) {
+		return open, "could not remove the dummy keychain item " + itemName(p)
 	}
 	return open, problem
 }

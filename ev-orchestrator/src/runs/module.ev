@@ -32,7 +32,7 @@ fn AgentEnv(config settings.Config, directory text) -> [] text {
 }
 
 fn Policy(config settings.Config) -> [] text {
-	return[] text { "model_reasoning_effort=\"" + config.Effort + "\"", "approval_policy=\"never\"", "sandbox_mode=\"workspace-write\"", "sandbox_workspace_write.network_access=true", "sandbox_workspace_write.writable_roots=[]"}
+	return[] text { "model_reasoning_effort=\"" + config.Effort + "\"", "approval_policy=\"never\"", "sandbox_mode=\"workspace-write\"", "sandbox_workspace_write.network_access=true", "sandbox_workspace_write.writable_roots=[]", "sandbox_workspace_write.exclude_slash_tmp=true"}
 }
 
 fn Arguments(config settings.Config, directory text, thread text, prompt text) -> [] text {
