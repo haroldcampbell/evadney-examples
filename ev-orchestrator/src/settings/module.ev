@@ -288,11 +288,21 @@ fn ReviewPrompt(grant authority.Capability, root text, values map[text] text) ->
 	let guide, missing = show(grant, root, ".agents/guides/review-kickoff.md", fn() -> bool { return false})
 	if missing != "" { return "", missing}
 	if text.Trim(guide) == "" { return "", "empty review kickoff"}
-	return expand(guide, values, [] text { "ISSUE", "SPEC", "PROGRESS", "POLICY"})
+	return expand(guide, values, [] text { "ISSUE", "SPEC", "PROGRESS", "POLICY", "KIND", "BASE"})
 }
 
 fn MissingHarness(config Config, harness text) -> text {
 	if harness == "Claude" && config.Claude.Executable == "" { return "missing claude settings"}
 	if harness == "Codex" && config.Codex == "" { return "missing codex settings"}
 	return ""
+}
+
+fn RebaseNote(grant authority.Capability, root text, heads text, release text) -> (text, text) {
+	let guide, missing = show(grant, root, ".agents/guides/rebase-note.md", fn() -> bool { return false})
+	if missing != "" { return "", missing}
+	if text.Trim(guide) == "" { return "", "empty rebase note"}
+	var values = make(map[text] text)
+	values["HEADS"] = heads
+	values["RELEASE"] = release
+	return expand(guide, values, [] text { "HEADS", "RELEASE"})
 }

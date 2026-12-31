@@ -21,7 +21,9 @@ use std.trace
 
 type Task struct {
 	Name text
-	Rounds i64
+	SpecRounds i64
+	BranchRounds i64
+	ReviewKind text
 	Team bool
 	TeamChanged bool
 	Harness text
@@ -88,7 +90,9 @@ fn history(t mut Task, spec json.Value) -> text {
 		let result, unreadable = readResult(folder)
 		if unreadable != "" { return unreadable}
 		let verdict, parsed = json.Field(result, "verdict")
-		if key(result, "reviewer") != "" && verdict.Kind == json.Kind.Object{ t.Rounds ++}
+		if key(result, "reviewer") != "" && verdict.Kind == json.Kind.Object{
+			if key(result, "reviewKind") == "branch" { t.BranchRounds ++} else { t.SpecRounds ++}
+		}
 		if pastApproval { continue}
 		let answer, bad = decisions.ReadDecision(folder + ".answer.json")
 		let stop, invalid = decisions.ReadDecision(folder + ".stop.json")
@@ -115,7 +119,7 @@ fn history(t mut Task, spec json.Value) -> text {
 				t.Facts.Approved = t.Team
 			}
 		}
-		if decision != "" { superseded = true}
+		if decision != "" && key(result, "reviewKind") != "branch" { superseded = true}
 		if decisions.StringField(answer, "kind") == "approve" {
 			t.Facts.Approved = true
 			let old, ok = json.Field(answer, "spec")
@@ -188,6 +192,7 @@ fn inspect(c board.Client, root text, data text, card board.Card) -> (Task, text
 	t.Facts.Now = time.NowMS()
 
 	if t.Facts.Failure == "" { t.Facts.Failure = key(result, "failure")}
+	t.ReviewKind = key(result, "reviewKind")
 	let decision = key(result, "reviewDecision")
 	if decision != "" { t.Facts.Review = decide.Action{ Kind: key(result, "next"), Reason: key(result, "reason")}}
 	if key(result, "reviewer") != "" && deadline > 0 { t.Facts.Review = decide.Action{ Kind: "review"}}
@@ -195,9 +200,10 @@ fn inspect(c board.Client, root text, data text, card board.Card) -> (Task, text
 		let current = decisions.Snapshot(c.Exec, root, t.Name)
 		if current.Problem != "" || ! decisions.SameScope(spec, decisions.Summary(current)) {
 			t.Facts.Approved = false
+			t.ReviewKind = "spec"
 			t.Facts.Review = decide.Action{ Kind: "review", Reason: "Team-approved spec changed"}
 			if decisions.FolderWideBugApproval(spec, decisions.Summary(current)) { t.Facts.Review = decide.Action{ Kind: "Needs you", Reason: "Spec scope changed: " + current.Target}}
-			if t.Rounds >= 2 { t.Facts.Review = decide.Action{ Kind: "Needs you", Reason: "Spec changed after two reviews"}}
+			if t.SpecRounds >= 2 { t.Facts.Review = decide.Action{ Kind: "Needs you", Reason: "Spec changed after two reviews"}}
 			if current.Problem != "" { t.Facts.Review = decide.Action{ Kind: "Needs you", Reason: current.Problem}}
 			if t.Facts.Review.Kind == "Needs you" && fs.Publish(folder + ".review.problem", [] byte(t.Facts.Review.Reason), true) != fs.Status.Ok{ return Task{}, "could not save changed spec reason"}
 		}
@@ -303,6 +309,7 @@ fn recordLocked(c board.Client, root text, t Task) -> text {
 	let launch, invalidLaunch = decisions.ReadDecision(folder + ".review.json")
 	if invalidLaunch != "" { return invalidLaunch}
 	let reviewer = key(launch, "reviewer")
+	var kind = key(launch, "kind")
 	var harness = t.Harness
 	if reviewer != "" { harness = review.Other(t.Harness); if harness != reviewer { return "reviewer does not match task"}}
 	if reviewer == "Claude" { let problem = runs.CleanReviewScratch(c.Exec, folder); if problem != "" { return problem}}
@@ -319,7 +326,7 @@ fn recordLocked(c board.Client, root text, t Task) -> text {
 			var message = outcome.Message
 			if reviewer == "Codex" { let last, read = fs.ReadText(folder + ".last", 65536); message = last}
 			verdict = review.Parse(message)
-			if verdict.Kind != json.Kind.Object{ failure = "Invalid spec review verdict"; class = "failure"} else {
+			if verdict.Kind != json.Kind.Object{ failure = "Invalid " + kind + " review verdict"; class = "failure"} else {
 				extra.Names = append(extra.Names, "verdict")
 				extra.Values = append(extra.Values, verdict)
 			}
@@ -358,7 +365,10 @@ fn recordLocked(c board.Client, root text, t Task) -> text {
 	let spec = decisions.Summary(snapshot)
 	var recorded = t
 	recorded.Facts = facts
-	recorded.Rounds = 0
+	recorded.Team = false
+	recorded.TeamChanged = false
+	recorded.SpecRounds = 0
+	recorded.BranchRounds = 0
 	let bad = history(mut recorded, spec)
 	if bad != "" { return bad}
 	facts = recorded.Facts
@@ -375,19 +385,29 @@ fn recordLocked(c board.Client, root text, t Task) -> text {
 	var decision = ""
 	var action = decide.Action{}
 	if facts.Replay == "" && facts.Failure == "" && ! facts.Stopped && ! facts.Revoked && facts.Changed == "" {
-		if reviewer != "" {
+		if reviewer != "" && kind == "branch" {
+			decision = "branch"
+			action = review.Branch(verdict, recorded.BranchRounds + 1, key(launch, "pathProblem"))
+			if recorded.TeamChanged{ action = decide.Action{ Kind: "Needs you", Reason: "Spec changed during branch review.\n" + review.Description(verdict)}}
+		} else if reviewer != "" {
 			let changed = snapshot.Problem != "" || snapshot.Digest != key(launch, "digest")
-			decision, action = review.Decision(verdict, c.Config.Delegate, recorded.Rounds + 1, changed, snapshot.Milestone, t.Name, c.Config.MaintainerPaths)
+			decision, action = review.Decision(verdict, c.Config.Delegate, recorded.SpecRounds + 1, changed, snapshot.Milestone, t.Name, c.Config.MaintainerPaths)
 			if decision == "team" { action.Reason = "Approved by the agent team " + snapshot.Target + " " + snapshot.Digest[: 8] + "\n" + action.Reason}
 		} else if recorded.TeamChanged || (text.Contains(status, "awaiting approval") && snapshot.Problem == "") {
+			kind = "spec"
 			decision = "review"
 			action = decide.Action{ Kind: "review", Reason: "Spec review"}
-			if recorded.Rounds >= 2 { action = decide.Action{ Kind: "Needs you", Reason: "Two spec review rounds completed"}}
+			if recorded.SpecRounds >= 2 { action = decide.Action{ Kind: "Needs you", Reason: "Two spec review rounds completed"}}
 			if snapshot.Problem != "" { action = decide.Action{ Kind: "Needs you", Reason: snapshot.Problem}}
 			let missing = settings.MissingHarness(c.Config, review.Other(t.Harness))
 			if missing != "" { action = decide.Action{ Kind: "Needs you", Reason: missing + " for spec review"}}
+		} else if decide.Next(facts).Kind == "Ready to land" {
+			kind = "branch"
+			decision = "branch"
+			action = review.BranchStart(recorded.BranchRounds)
 		}
 	}
+	if kind != "" { extra.Names = append(extra.Names, "reviewKind"); extra.Values = append(extra.Values, runs.String(kind))}
 	facts.Review = action
 	let next = decide.Next(facts)
 	if decision != "" {
@@ -449,19 +469,10 @@ fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason tex
 	var reviewReceipt = ""
 	if reviewing {
 		thread = ""
-		let spec = decisions.Snapshot(c.Exec, root, t.Name)
-		if spec.Problem != "" { return false, spec.Problem}
-		var values = make(map[text] text)
-		values["ISSUE"] = text.FormatI64(fresh.Number)
-		values["SPEC"] = "evadney-proj/" + spec.Target
-		values["PROGRESS"] = "evadney-proj/.agents/tasks/" + t.Name + "-progress.md"
-		let policy, encoded = json.Emit(c.Config.MaintainerPaths, json.DefaultLimits())
-		values["POLICY"] = policy
-		if c.Config.MaintainerPaths.Kind != json.Kind.Object{ values["POLICY"] = "Every path requires the maintainer."}
-		let expanded, problem = settings.ReviewPrompt(c.Exec, root, values)
-		if problem != "" { return false, problem}
+		let expanded, receipt, invalid = reviewerPrompt(c, root, t, harness)
+		if invalid != "" { return false, invalid}
 		prompt = expanded
-		reviewReceipt = "{\"reviewer\":\"" + harness + "\",\"digest\":\"" + spec.Digest + "\"}"
+		reviewReceipt = receipt
 	} else if thread == "" && t.Number > 0 {
 		let kickoff, status = fs.ReadText(runs.Folder(t.Folder, 1) + ".prompt", 49152)
 		if status != fs.ReadStatus.Ok{ return false, "could not read kickoff"}; prompt = kickoff
@@ -534,12 +545,19 @@ fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason tex
 	}
 	if fs.Publish(folder + ".delivery", [] byte(receipt), true) != fs.Status.Ok{ return false, "could not save answer delivery"}
 	if reviewing {
+		let headsStatus = fs.Remove(folder + ".heads.json")
+		if headsStatus != fs.Status.Missing && headsStatus != fs.Status.Ok{ return false, "could not clear unused author heads"}
 		let stale = fs.Remove(folder + ".last")
 		if stale != fs.Status.Ok && stale != fs.Status.Missing{ return false, "could not clear unused last message"}
 		if fs.Publish(folder + ".review.json", [] byte(reviewReceipt), true) != fs.Status.Ok{ return false, "could not save review receipt"}
 	} else {
 		let removed = fs.Remove(folder + ".review.json")
 		if removed != fs.Status.Missing && removed != fs.Status.Ok{ return false, "could not clear unused review receipt"}
+	}
+	if ! reviewing {
+		let prepared, invalid = authorPrompt(c, root, t, folder, prompt)
+		if invalid != "" { return false, invalid}
+		prompt = prepared
 	}
 	let problem = runs.Launch(c.Exec, c.Config, harness, root, path.Dir(path.Dir(t.Folder)), t.Session, folder, thread, prompt, reviewing)
 	return problem == "", problem
@@ -571,10 +589,15 @@ fn observe(c board.Client, root text, data text, snapshot board.Snapshot) -> ([]
 }
 
 fn move(c board.Client, s board.Snapshot, t Task, status text, reason text) -> text {
-	if t.Card.Status == status { return ""}
-	let problem = board.Move(c, s, t.Card, status)
-	if problem == "" { cli.Out(render.Terminal(t.Name + " " + status + " " + reason) + "\n"); runs.Boundary("card")}
-	return problem
+	if s.Project == "" { return cardState(c, s, t, status)}
+	if t.Card.Status != status {
+		let problem = board.Move(c, s, t.Card, status)
+		if problem != "" { return problem}
+		cli.Out(render.Terminal(t.Name + " " + status + " " + reason) + "\n")
+	}
+	let issue = cardState(c, s, t, status)
+	if issue == "" && t.Card.Status != status { runs.Boundary("card")}
+	return issue
 }
 
 fn problems(previous text, message text) -> text {
@@ -612,6 +635,70 @@ fn saveStartProblem(folder text, failure text) -> text {
 	return ""
 }
 
+// Each payload is immutable. The sent cursor advances only after GitHub
+// confirms its fields and comment. Local decisions can add more during a cooldown.
+fn cardState(c board.Client, snapshot board.Snapshot, t Task, state text) -> text {
+	let taskDir, exists = fs.Metadata(t.Folder)
+	if exists == fs.Status.Missing{ return ""}
+	let receipt = path.Join(t.Folder, "card.sent")
+	let cursor, read = fs.ReadText(receipt, 64)
+	var sent i64 = 0
+	if read != fs.ReadStatus.Missing{
+		let number, parsed = text.ParseI64(cursor)
+		if read != fs.ReadStatus.Ok || parsed != text.ParseI64Status.Ok || number < 1 { return "invalid card comment receipt"}
+		sent = number
+	}
+	let prefix = path.Join(t.Folder, "card-")
+	var last = json.Value{}
+	var n = sent
+	if sent > 0 {
+		let previous, error = decisions.ReadDecision(prefix + text.FormatI64(sent) + ".json")
+		if error != "" || previous.Kind != json.Kind.Object{ return "missing recorded card transition"}
+		last = previous
+	}
+	for {
+		let event, invalid = decisions.ReadDecision(prefix + text.FormatI64(n + 1) + ".json")
+		if invalid != "" { return invalid}
+		if event.Kind != json.Kind.Object{ break}
+		last = event
+		n ++
+	}
+	if state != "" && key(last, "state") != state {
+		n ++
+		let sequence = text.FormatI64(n)
+		let clock, failed = command(c, "/bin/date", [] text { "+%H:%M"})
+		if failed != "" { return failed}
+		let line = t.Harness + " · run " + text.FormatI64(t.Number) + " · " + state + " · " + clock
+		var body = state
+		let source, found = progress.Read(t.File)
+		var summary = t.Facts.Progress
+		if found == fs.ReadStatus.Ok{ summary = progress.Parse(t.Name, source).Status}
+		let cr = text.Index(summary, "\r")
+		if cr >= 0 { summary = summary[: cr]}
+		if summary != "" { body += "\n\nStatus: " + summary}
+		let marker = "<!-- ev-orchestrator " + t.Name + " state " + sequence + " " + text.FormatI64(time.NowMS()) + " -->"
+		last = json.Value{ Kind: json.Kind.Object, Names: [] text { "state", "line", "body", "marker", "harness"}, Values: [] json.Value{ runs.String(state), runs.String(line), runs.String(body), runs.String(marker), runs.String(t.Harness)}}
+		let saved, valid = json.Emit(last, runs.ResultLimits())
+		if valid != json.Status.Ok || fs.Publish(prefix + sequence + ".json", [] byte(saved), false) != fs.Status.Ok{ return "could not record card transition"}
+	}
+	if snapshot.Project == "" || t.Card.IssueID == "" { return ""}
+	for var i = sent + 1; i <= n; i ++ {
+		var event = last
+		if i < n {
+			let earlier, invalid = decisions.ReadDecision(prefix + text.FormatI64(i) + ".json")
+			if invalid != "" { return invalid}
+			event = earlier
+		}
+		let fields = board.CardFields(c, snapshot, t.Card, key(event, "harness"), key(event, "line"))
+		if fields != "" { return fields}
+		let problem = board.Comment(c, t.Card, key(event, "marker"), key(event, "body"))
+		if problem != "" { return problem}
+		runs.Boundary("comment")
+		if fs.Publish(receipt, [] byte(text.FormatI64(i)), true) != fs.Status.Ok{ return "could not record card comment"}
+	}
+	return ""
+}
+
 fn comments(c board.Client, t Task) -> text {
 	if t.Card.IssueID == "" { return ""}
 	for var n = 1; n <= t.Number; n ++ {
@@ -645,7 +732,11 @@ fn comments(c board.Client, t Task) -> text {
 	return ""
 }
 
-type Watches struct { Runs map[text] Watch}
+type Watches struct {
+	Runs map[text] Watch
+	WarnedHarness bool
+	WarnedStatus bool
+}
 
 type Watch struct {
 	Bytes i64
@@ -685,6 +776,10 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 	var wakeAt i64 = 0
 	let stopProblem = decisions.RecoverStops(c.Exec, data)
 	let snapshot, bad = board.Read(c)
+	if bad == "" {
+		if snapshot.HarnessField == "" && ! watches.WarnedHarness{ cli.Err("Missing project field Harness. See README, Card fields.\n"); watches.WarnedHarness = true}
+		if snapshot.StatusTextField == "" && ! watches.WarnedStatus{ cli.Err("Missing project field Agent status. See README, Card fields.\n"); watches.WarnedStatus = true}
+	}
 	let limited = board.Limited(c)
 	if bad != "" && ! limited && (startup || ! text.HasPrefix(bad, "settings:")) {
 		return poll, problems(bad, stopProblem)
@@ -721,6 +816,10 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 			} else if bad == "" {
 				var current = t.Card.Status
 				if(!t.Card.Open && t.Card.Status != "Landed") || t.Card.ID == "" { current = "Backlog"}
+				if t.Card.ID != "" && last != current {
+					let changed = cardState(c, snapshot, t, current)
+					if changed != "" { problem = problems(problem, changed); continue}
+				}
 				if last != current && fs.Publish(file, [] byte(current), true) != fs.Status.Ok{ problem = problems(problem, "could not record board status"); busy = true; t.Facts.Busy = true}
 			}
 		}
@@ -730,6 +829,12 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 			t.Facts.Dirty = changed
 		}
 		var action = decide.Next(t.Facts)
+		// The progress file can change after the last job result was published.
+		if action.Kind == "Ready to land" && (t.ReviewKind != "branch" || t.Facts.Review.Kind != "Ready to land") {
+			t.ReviewKind = "branch"
+			action = review.BranchStart(t.BranchRounds)
+			if t.Facts.Busy && action.Kind == "review" { action = decide.Action{ Kind: "wait"}}
+		}
 		// Once a removal has begun, the progress file may be gone.
 		let removing, begun = fs.Metadata(path.Join(t.Folder, "removing"))
 		if bad == "" && t.Card.Status == "Ready to land" && t.Number > 0 && (action.Kind == "Ready to land" || (begun == fs.Status.Ok && action.Kind != "continue" && ! t.Facts.Live && ! t.Facts.Unrecorded)) {
@@ -772,11 +877,19 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 		let waitingFile = path.Join(t.Folder, "waiting.json")
 		if waiting != "" {
 			problem = problems(problem, saveWaiting(t, waiting, deadline))
+			problem = problems(problem, cardState(c, snapshot, t, "Waiting"))
 			continue
 		}
 		let cleared = fs.Remove(waitingFile)
 		if cleared != fs.Status.Ok && cleared != fs.Status.Missing{ problem = problems(problem, "could not clear waiting reason")}
-		if action.Kind == "wait" { continue}
+		if action.Kind == "wait" {
+			if(bad == "" || limited) && (t.Number > 0 || t.Facts.StartProblem != "") {
+				var state = t.Facts.Card
+				if ! t.Facts.Open{ state = "Backlog"}
+				problem = problems(problem, cardState(c, snapshot, t, state))
+			}
+			continue
+		}
 		if action.Kind == "stop" {
 			let stopped = process.StopJob(c.Exec, runs.Folder(t.Folder, t.Number), 8000)
 			if stopped.State == process.JobState.Running || stopped.State == process.JobState.Unknown{ problem = problems(problem, "could not stop " + t.Name); busy = true; continue}
@@ -784,7 +897,7 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 			cli.Out(t.Name + " stopped\n")
 		} else if action.Kind == "record" {
 			delete(watches.Runs, runs.Folder(t.Folder, t.Number))
-			if bad == "" && t.Card.Status == "Queued" { issue = move(c, snapshot, t, "Working", "")}
+			if bad == "" && t.Card.Open && (t.Card.Status == "Queued" || t.Card.Status == "Needs you" || t.Card.Status == "Ready to land") { issue = move(c, snapshot, t, "Working", "")}
 			if issue == "" { issue = record(c, root, t)}
 			if issue == "" {
 				let result, invalid = readResult(runs.Folder(t.Folder, t.Number))
@@ -802,17 +915,23 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 					busy = true
 					continue
 				}
-				if action.Kind == "review" && fs.Publish(runs.Folder(t.Folder, t.Number) + ".review.problem", [] byte(failure), true) != fs.Status.Ok{ issue = "could not save review problem"}
+				if t.Number > 0 && fs.Publish(runs.Folder(t.Folder, t.Number) + ".review.problem", [] byte(failure), true) != fs.Status.Ok{ issue = "could not save review problem"}
 				if t.Number == 0 { issue = saveStartProblem(t.Folder, failure)}
 				if issue == "" { issue = move(c, snapshot, t, "Needs you", failure)}
 			} else if started {
 				launched = true; live ++
 				if t.Card.Status == "Working" { cli.Out(t.Name + " started run " + text.FormatI64(t.Number + 1) + "\n")}
-				if ! limited { issue = move(c, snapshot, t, "Working", "")}
+				t.Number ++
+				if t.Number == 1 {
+					let pinned, read = fs.ReadText(path.Join(t.Folder, "harness"), 256)
+					if read == fs.ReadStatus.Ok{ t.Harness = pinned}
+				}
+				issue = move(c, snapshot, t, "Working", "")
 			}
-		} else if bad == "" { issue = move(c, snapshot, t, action.Kind, action.Reason)}
+		} else if bad == "" || limited { issue = move(c, snapshot, t, action.Kind, action.Reason)}
 		if issue != "" { problem = problems(problem, t.Name + ": " + issue); busy = true}
 	}
+
 	if bad == "" { for var i = 0; i < len(tasks); i ++ { problem = problems(problem, comments(c, tasks[i]))}}
 	let remaining = wakeAt - time.NowMS()
 	if wakeAt == 0 || remaining > poll { return poll, problem}
@@ -835,39 +954,24 @@ fn memory(config settings.Config) -> (i64, bool) {
 	return process.AvailableMemory()
 }
 
-fn checkPanel(exec authority.Capability, config settings.Config) -> (process.Handle, process.Observation) {
-	let dirs, split = text.Split(config.Path, ":", 4096)
-	for var i = 0; i < len(dirs); i ++ {
-		if ! text.HasPrefix(dirs[i], "/") { continue}
-		let executable = path.Join(dirs[i], "code")
-		let resolved, status = fs.ResolvePath(executable)
-		if status == fs.Status.Ok{ return process.Start(exec, process.Request{ Executable: executable, Directory: "/", Args: [] text { "--list-extensions"}, Environment: settings.GitEnvironment(config.Path), TimeoutMS: 3000, Stdout: process.StreamMode.Capture, StdoutBytes: 65536, Stderr: process.StreamMode.Discard})}
-	}
-	return process.Handle{}, process.Observation{ State: process.AsyncState.Terminal}
-}
-
-fn panelHint(probe mut process.Observation, handle process.Handle) {
-	if probe.State == process.AsyncState.Invalid{ return}
-	if probe.State == process.AsyncState.Pending{ let current = process.Poll(handle); probe.State = current.State; probe.Result = current.Result}
-	if probe.State == process.AsyncState.Pending{ return}
-	let result = probe.Result
-	probe.State = process.AsyncState.Invalid
-	if result.Outcome == process.Outcome.Exited && result.ExitCode == 0 {
-		let extensions, split = text.Split(text(result.Stdout), "\n", 8192)
-		for var i = 0; i < len(extensions); i ++ {
-			if text.Trim(extensions[i]) == "evadney-language.ev-orchestrator" { return}
+fn panelHint() {
+	let home, known = cli.Env("HOME")
+	let extensions = path.Join(home, ".vscode/extensions")
+	let names, listed = fs.ListDirectory(extensions, 4096)
+	for var i = 0; known && listed == fs.Status.Ok && i < len(names); i ++ {
+		if text.HasPrefix(names[i], "evadney-language.ev-orchestrator-") {
+			let info, found = fs.Metadata(path.Join(extensions, names[i]))
+			if found == fs.Status.Ok && info.Kind == fs.Kind.Directory{ return}
 		}
 	}
-	cli.Err("The VS Code panel isn't installed, so you can't approve or answer with a click. Install it: see README, VS Code.\n")
+	cli.Err("Install the panel to approve or answer in VS Code. See README, VS Code.\n")
 }
 
 fn runLocked(exec authority.Capability, network authority.Capability, root text, data text, poll i64, once bool) -> text {
 	var previous = ""
 	var config, invalid = settings.Load(exec, root)
 	if invalid != "" { return "fix settings on main: " + invalid}
-	let handle, started = checkPanel(exec, config)
-	var probe = started
-	panelHint(mut probe, handle)
+	panelHint()
 	var client = board.Client{ LimitFile: path.Join(data, "github.retry"), Config: config, Exec: exec, Network: network}
 	if config.Claude.Executable == "" { let version = versionProblem(client, "Codex"); if version != "" { return version}}
 	let heavy, status = fs.TryLock(path.Join(data, "heavy.lock")); if status == fs.Status.Ok{ fs.Unlock(heavy)} else if status != fs.Status.Occupied{ return "could not prepare shared heavy lock"}
@@ -881,7 +985,6 @@ fn runLocked(exec authority.Capability, network authority.Capability, root text,
 		}
 		let baseline = decisionCount(data)
 		let delayMS, problem = pass(client, root, data, paused, startup, mut watches, poll)
-		panelHint(mut probe, handle)
 		if startup && text.HasPrefix(problem, "settings:") { return problem}
 		startup = false
 		if once { return problem}
@@ -894,7 +997,6 @@ fn runLocked(exec authority.Capability, network authority.Capability, root text,
 			let before = time.NowMS()
 			time.SleepMS(delay)
 			if time.NowMS() - before > delay + 1000 { watches.Runs = make(map[text] Watch); break}
-			panelHint(mut probe, handle)
 			remaining -= delay
 			if remaining > 0 && decisionCount(data) != baseline { break}
 		}
@@ -1049,4 +1151,114 @@ fn land(c board.Client, root text, t Task) -> (bool, text) {
 	let r = process.Run(c.Exec, process.Request{ Executable: "/bin/sh", Directory: "/", Args: [] text { script, "remove", t.Name}, Environment: settings.GitEnvironment(c.Config.Path), TimeoutMS: 30000, Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Capture, StderrBytes: 8192})
 	if r.Outcome != process.Outcome.Exited || r.ExitCode != 0 { return false, "wt.sh remove: " + text.Trim(text(r.Stderr))}
 	return true, ""
+}
+
+fn heads(c board.Client, root text, t Task, kickoff bool) -> (json.Value, text) {
+	var result = json.Value{ Kind: json.Kind.Object, Names: [] text {}, Values: [] json.Value{}}
+	let names = settings.Repositories()
+	for var i = 0; i < len(names); i ++ {
+		let repo, invalid = commits.Locate(root, t.Name, names[i], c.Config.Path)
+		if invalid != "" { return json.Value{}, invalid}
+		var ref = "refs/heads/main"
+		if kickoff { ref = repo.Branch}
+		let id, problem = commits.Git(c.Exec, repo, [] text { "rev-parse", "--verify", ref})
+		if problem != "" { return json.Value{}, problem}
+		result.Names = append(result.Names, names[i])
+		result.Values = append(result.Values, runs.String(text.Trim(id)))
+	}
+	return result, ""
+}
+
+fn reviewerPrompt(c board.Client, root text, t Task, harness text) -> (text, text, text) {
+	if t.Facts.RetryAt > 0 && t.Facts.Review.Reason == "" {
+		let folder = runs.Folder(t.Folder, t.Number)
+		let receipt, found = fs.ReadText(folder + ".review.json", 65536)
+		let prompt, read = fs.ReadText(folder + ".prompt", 49152)
+		if found != fs.ReadStatus.Ok || read != fs.ReadStatus.Ok{ return "", "", "missing recorded review prompt or receipt"}
+		return prompt, receipt, ""
+	}
+	let spec = decisions.Snapshot(c.Exec, root, t.Name)
+	let kind = t.ReviewKind
+	if kind != "branch" && spec.Problem != "" { return "", "", spec.Problem}
+	let base, failed = heads(c, root, t, false)
+	if failed != "" { return "", "", failed}
+	var bases = ""
+	var protected = ""
+	for var i = 0; i < len(base.Names); i ++ {
+		let name = base.Names[i]
+		let id = key(base, name)
+		if bases != "" { bases += "\n"}
+		bases += name + " " + id
+		if kind == "branch" && t.Team && protected == "" {
+			let repo, invalid = commits.Locate(root, t.Name, name, c.Config.Path)
+			if invalid != "" { return "", "", invalid}
+			let diff, bad = commits.Git(c.Exec, repo, [] text { "diff", "--no-renames", "--name-only", "-z", id + "..." + repo.Branch, "--"})
+			if bad != "" { return "", "", bad}
+			if len(diff) >= 1048576 { return "", "", "Branch path list exceeds 1 MiB"}
+			protected = review.DiffPaths(name, diff, t.Name, c.Config.MaintainerPaths)
+		}
+	}
+	var values = make(map[text] text)
+	values["ISSUE"] = text.FormatI64(t.Card.Number)
+	values["KIND"] = kind
+	values["BASE"] = bases
+	values["SPEC"] = "evadney-proj/" + spec.Target
+	if spec.Target == "" { values["SPEC"] = "(no recorded spec)"}
+	values["PROGRESS"] = "evadney-proj/.agents/tasks/" + t.Name + "-progress.md"
+	let policy, encoded = json.Emit(c.Config.MaintainerPaths, json.DefaultLimits())
+	values["POLICY"] = policy
+	if c.Config.MaintainerPaths.Kind != json.Kind.Object{ values["POLICY"] = "Every path requires the maintainer."}
+	let expanded, problem = settings.ReviewPrompt(c.Exec, root, values)
+	if problem != "" { return "", "", problem}
+	let receipt = json.Value{ Kind: json.Kind.Object, Names: [] text { "reviewer", "kind", "digest", "base", "pathProblem"}, Values: [] json.Value{ runs.String(harness), runs.String(kind), runs.String(spec.Digest), base, runs.String(protected)}}
+	let serialized, valid = json.Emit(receipt, json.DefaultLimits())
+	if valid != json.Status.Ok{ return "", "", "could not encode review receipt"}
+	return expanded, serialized, ""
+}
+
+fn authorPrompt(c board.Client, root text, t Task, folder text, prompt text) -> (text, text) {
+	if t.Number > 0 && t.Facts.RetryAt > 0 && t.Facts.Answer == "" && t.Facts.Approval == "" {
+		let prev = runs.Folder(t.Folder, t.Number)
+		let last, invalid = readResult(prev)
+		if invalid != "" { return "", invalid}
+		if key(last, "class") != "lost" {
+			let delivery, saved = fs.ReadText(prev + ".delivery", 65536)
+			if saved != fs.ReadStatus.Ok{ return "", "could not read retry delivery"}
+			if fs.Publish(folder + ".delivery", [] byte(delivery), true) != fs.Status.Ok{ return "", "could not save retry delivery"}
+			let original, read = fs.ReadText(prev + ".prompt", 49152)
+			if read != fs.ReadStatus.Ok{ return "", "could not read retry prompt"}
+			let stale = fs.Remove(folder + ".heads.json")
+			if stale != fs.Status.Ok && stale != fs.Status.Missing{ return "", "could not clear unused heads"}
+			return original, ""
+		}
+	}
+	let current, problem = heads(c, root, t, t.Number == 0)
+	if problem != "" { return "", problem}
+	var moved = ""
+	for var n = t.Number; n > 0; n -- {
+		let old, failed = decisions.ReadDecision(runs.Folder(t.Folder, n) + ".heads.json")
+		if failed != "" { return "", failed}
+		if old.Kind == json.Kind.Invalid{ if n == 1 { return "", "missing recorded author heads"}; continue}
+		for var i = 0; i < len(current.Names); i ++ {
+			let name = current.Names[i]
+			let before = key(old, name)
+			if before == "" { return "", "missing recorded head for " + name}
+			if before != key(current, name) {
+				if moved != "" { moved += "\n"}
+				moved += name + " " + before + " " + key(current, name)
+			}
+		}
+		break
+	}
+	var body = prompt
+	if moved != "" {
+		let release, found = fs.ResolvePath(path.Join(root, "evadney-lang/release/current"))
+		if found != fs.Status.Ok{ return "", "could not resolve active release"}
+		let note, missing = settings.RebaseNote(c.Exec, root, moved, path.Base(release))
+		if missing != "" { return "", missing}
+		body = note + "\n\n" + prompt
+	}
+	let encoded, status = json.Emit(current, json.DefaultLimits())
+	if status != json.Status.Ok || fs.Publish(folder + ".heads.json", [] byte(encoded), true) != fs.Status.Ok{ return "", "could not save author heads"}
+	return body, ""
 }

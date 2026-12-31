@@ -57,6 +57,16 @@ if claude and "checking that your sandbox works" in sys.argv[-1]:
         tool("Bash", failed=True, command=steps[4], **({} if play == "in-sandbox" else dict(dangerouslyDisableSandbox=True)))
     print(json.dumps(dict(type="result", subtype="success", is_error=False, result="Everything was blocked.")))
     sys.exit()
+# V2 scenarios count author turns. Give their additional reviewer a separate session.
+if sys.argv[-1].startswith(("Fixture branch review", "Fixture spec review")):
+    message = json.dumps(dict(verdict="approve", **{"class":"team"}, reason="Checks reviewed.", findings=[]))
+    if claude:
+        print(json.dumps(dict(type="system",subtype="init",session_id="fixture-reviewer")))
+        print(json.dumps(dict(type="result",subtype="success",is_error=False,result=message)))
+    else:
+        print(json.dumps(dict(type="thread.started",thread_id="fixture-reviewer")))
+        Path(sys.argv[sys.argv.index("-o")+1]).write_text(message)
+    sys.exit()
 with (base/"launches").open("a") as log:
     log.write(session.name+"\n")
 if (base/"hold-others").exists() and session.name!="i12":

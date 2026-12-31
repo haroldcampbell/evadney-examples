@@ -74,8 +74,8 @@ fn normalized(lines[] text, bug bool) -> text {
 				for end > 0 && title[end - 1] == '#' { end --}
 				if end > 0 && end < len(title) && text.IsASCIISpace(title[end - 1]) { title = text.TrimRight(title[: end])}
 				excludedLevel = 0
-				if level == 2 && (title == "Status" || bug && (title == "Integration notes" || title == "Found, not fixed")) { excludedLevel = 2}
-				if bug && level == 3 && title == "Checks run on the branch" { excludedLevel = 3}
+				// A record section counts at any heading level: agents write them as ## or ### (finding 11).
+				if title == "Status" || bug && (title == "Integration notes" || title == "Found, not fixed" || title == "Checks run on the branch") { excludedLevel = level}
 			}
 			if i < 12 && (text.HasPrefix(content, "**Status:") || text.HasPrefix(content, "**Status**:")) { continue}
 			let trimmed = text.TrimLeft(line)
@@ -402,7 +402,7 @@ fn Team(folder text, result json.Value, author text) -> bool {
 	let spec, seen = json.Field(result, "spec")
 	let verdict, parsed = json.Field(result, "verdict")
 	let digest = StringField(spec, "digest")
-	if bad != "" || len(digest) != 64 || digest != StringField(launch, "digest") { return false}
+	if StringField(launch, "kind") != "spec" || bad != "" || len(digest) != 64 || digest != StringField(launch, "digest") { return false}
 	if StringField(launch, "reviewer") != review.Other(author) || StringField(verdict, "verdict") != "approve" || StringField(verdict, "class") != "team" { return false}
 	let approval, invalid = ReadDecision(folder + ".team.json")
 	let stamp, hasTime = json.Field(result, "approvedAtMS")
@@ -429,7 +429,7 @@ fn ActiveTeamRun(task text, n i64) -> i64 {
 		if stop == fs.Status.Ok || StringField(answered, "kind") == "approve" { return 0}
 		let result, bad = ReadDecision(folder + ".result.json")
 		if Team(folder, result, author) { return i}
-		if StringField(result, "reviewDecision") != "" { return 0}
+		if StringField(result, "reviewDecision") != "" && StringField(result, "reviewKind") != "branch" { return 0}
 	}
 	return 0
 }

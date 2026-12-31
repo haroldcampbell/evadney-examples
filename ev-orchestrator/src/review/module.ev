@@ -52,7 +52,6 @@ fn Safe(entry text) -> bool {
 
 fn pathProblem(entry text, agent text, paths json.Value) -> text {
 	let slash = text.Index(entry, "/")
-	if slash < 1 || slash == len(entry) - 1 || ! Safe(entry) { return "Invalid Touches path: " + entry}
 	let repo, ok = text.LowerASCII(entry[: slash])
 	let name, folded = text.LowerASCII(entry[slash + 1:])
 	let rules, known = json.Field(paths, repo)
@@ -92,6 +91,8 @@ fn Touches(source text, agent text, paths json.Value) -> text {
 		if ! text.HasPrefix(line, "- ") && ! text.HasPrefix(line, "* ") && ! text.HasPrefix(line, "+ ") { return "Invalid Touches list"}
 		var entry = text.Trim(line[2:])
 		if len(entry) >= 2 && entry[0] == 96 && entry[len(entry) - 1] == 96 { entry = entry[1: len(entry) - 1]}
+		let slash = text.Index(entry, "/")
+		if slash < 1 || slash == len(entry) - 1 || ! Safe(entry) { return "Invalid Touches path: " + entry}
 		let problem = pathProblem(entry, agent, paths)
 		if problem != "" { return problem}
 		count ++
@@ -110,4 +111,35 @@ fn Decision(verdict json.Value, delegate bool, round i64, changed bool, source t
 	let protected = Touches(source, agent, paths)
 	if protected != "" { needs.Reason = protected + "\n" + reason; return "maintainer", needs}
 	return "team", decide.Action{ Kind: "continue", Reason: reason}
+}
+
+fn DiffPaths(repository text, names text, agent text, paths json.Value) -> text {
+	let entries, split = text.Split(names, "\x00", 65536)
+	if split != text.EditStatus.Ok{ return "Could not list branch paths"}
+	for var i = 0; i < len(entries); i ++ {
+		if entries[i] != "" {
+			let problem = pathProblem(repository + "/" + entries[i], agent, paths)
+			if problem != "" { return problem}
+		}
+	}
+	return ""
+}
+
+fn Branch(verdict json.Value, round i64, protected text) -> decide.Action{
+	let reason = Description(verdict)
+	if protected != "" { return decide.Action{ Kind: "Needs you", Reason: protected + "\n" + reason}}
+	if Field(verdict, "verdict") == "maintainer" { return decide.Action{ Kind: "Needs you", Reason: reason}}
+	let findings, found = json.Field(verdict, "findings")
+	for var i = 0; i < len(findings.Values); i ++ {
+		if Field(findings.Values[i], "label") == "blocking" {
+			if round < 2 { return decide.Action{ Kind: "continue", Reason: reason}}
+			return decide.Action{ Kind: "Needs you", Reason: reason}
+		}
+	}
+	return decide.Action{ Kind: "Ready to land", Reason: reason}
+}
+
+fn BranchStart(completed i64) -> decide.Action{
+	if completed >= 2 { return decide.Action{ Kind: "Needs you", Reason: "Two branch review rounds completed"}}
+	return decide.Action{ Kind: "review", Reason: "Branch review"}
 }

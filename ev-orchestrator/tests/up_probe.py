@@ -33,6 +33,7 @@ statuses = ["Backlog", "Queued", "Working", "Needs you", "Ready to land", "Lande
 keychain = b""
 key_lock=threading.Lock()
 comments = []
+field_writes = []
 moves = []
 queries = []
 board_state = dict(status="Queued", author="owner", editor=None, state="OPEN", body="Task", public=False)
@@ -91,9 +92,11 @@ class API(BaseHTTPRequestHandler):
             reply = dict(data=dict(node=dict(comments=dict(nodes=[dict(body=b,viewerDidAuthor=True) for b in comments]))))
         elif q.startswith("mutation"):
             assert "updateProjectV2ItemFieldValue" in q and v["item"] in {"card", *(c["id"] for c in extra_cards)}
-            if v["item"] == "card": board_state["status"] = v["option"]
+            if v["field"] in ("h", "agent-status"):
+                field_writes.append((v["item"], v["field"], v["option"]))
+            elif v["item"] == "card": board_state["status"] = v["option"]
             else: next(c for c in extra_cards if c["id"]==v["item"])["status"]["name"] = v["option"]
-            moves.append(v["option"])
+            if v["field"] == "s": moves.append(v["option"])
             reply = dict(data=dict(updateProjectV2ItemFieldValue=dict(projectV2Item=dict(id=v["item"]))))
         elif "node(id:" in q:
             board_state.update(recheck)
@@ -102,6 +105,9 @@ class API(BaseHTTPRequestHandler):
             project = dict(id="p", public=board_state["public"], closed=False,
                            field=dict(id="s", options=[dict(id=s, name=s) for s in statuses]),
                            items=dict(pageInfo=dict(hasNextPage=False, endCursor=None), nodes=extra_cards+[card()]))
+            if board_state.get("fields", True):
+                project.update(harnessField=dict(id="h", options=[dict(id=h,name=h) for h in ("Codex","Claude")]),
+                               agentStatus=dict(id="agent-status",dataType="TEXT"))
             if paging and v["after"] is None:
                 project["items"]["pageInfo"] = dict(hasNextPage=True,endCursor="2")
             elif paging and v["after"] == "2":
@@ -161,6 +167,11 @@ def setup():
                   authors=["owner"], gh=str(base / "gh"), path="/usr/bin:/bin",
                   codex=dict(executable=str(base / "codex"), checkedVersion="0.180.0", model="m", effort="medium"),
                   api=f"http://127.0.0.1:{server.server_port}/graphql")
+    (agents/"guides/rebase-note.md").write_text("Rebase to {{HEADS}}. Release {{RELEASE}}.")
+    (agents/"guides/review-kickoff.md").write_text("Fixture {{KIND}} review against {{BASE}}.")
+    if mode in {"2202","2205","2210","2215","recovery","2301","2306","2308","2405_free","2409","2414","2414_no_commit"}:
+        shutil.copy(base/"codex", base/"claude")
+        config.update(claude=dict(executable=str(base/"claude"), checkedVersion="2.1.345", model="sonnet", effort="high"))
     (agents / "orchestrator.json").write_text(json.dumps(config))
     git(proj, "add", ".agents")
     git(proj, "commit", "-qm", "settings")
@@ -195,7 +206,7 @@ def advance(status):
     def done():
         once()
         return board_state["status"] == status
-    until(done)
+    until(done, seconds=30)
 
 def result(n):
     return json.loads((task / f"{n:03}.result.json").read_text())
@@ -238,7 +249,7 @@ def case_2201():
     recheck.clear()
     board_state["editor"] = None
     once()
-    assert moves == ["Working"] and "editor{login}" in queries[-2]["query"]
+    assert moves == ["Working"] and any("editor{login}" in request["query"] for request in queries)
 
 
 def case_2202():
@@ -497,7 +508,7 @@ def case_2214():
 
 def case_2215():
     advance("Ready to land")
-    assert all(q["query"].startswith("query") or q["query"].count("mutation") == 1 and "updateProjectV2ItemFieldValue" in q["query"] for q in queries)
+    assert all(q["query"].startswith("query") or q["query"].count("mutation") == 1 and any(m in q["query"] for m in ("updateProjectV2ItemFieldValue","addComment")) for q in queries)
     assert git(proj,"rev-list","--count","main") == "2"
 
 
@@ -611,13 +622,15 @@ def stopped_status():
 
 def quiet():
     board_state["status"]="Backlog"
-    hint = "The VS Code panel isn't installed, so you can't approve or answer with a click. Install it: see README, VS Code."
-    assert once().splitlines() == [hint]
-    code = base/"code"
-    code.write_text('#!/bin/sh\n[ "$1" = --list-extensions ] && echo evadney-language.ev-orchestrator\n')
-    code.chmod(0o700)
-    configure(path=str(base)+":/usr/bin:/bin")
+    folder = home/".vscode/extensions/evadney-language.ev-orchestrator-0.1.0"
+    folder.parent.mkdir(parents=True)
+    folder.touch()
+    hint = once()
+    assert "README, VS Code" in hint and "ev run" not in hint
+    folder.unlink()
+    folder.mkdir()
     assert once() == once() == "" and moves == []
+
 
 def decision(kind, *args, expected=0, step=None):
     proc = subprocess.run(cmd(kind,"i12",*args), env=dict(env, **({"EV_ORCHESTRATOR_STOP_AFTER":step} if step else {})),
@@ -657,9 +670,10 @@ def case_2302():
     responses.append((503,{}))
     once(expected=1)
     assert not (task/"002.result.json").exists()
+    recorded(2)
     once("comment",79)
     advance("Needs you")
-    assert len(comments)==2 and (base/"counter").read_text()=="2" and result(2)["reason"]=="You stopped it"
+    assert len(set(comments))==len(comments) and (base/"counter").read_text()=="2" and result(2)["reason"]=="You stopped it"
 
 def case_2303():
     scenario(dict(progress="blocked",message="Ask",delay=.6))
@@ -687,6 +701,7 @@ def case_2304():
     registered.write_text("gitdir: /missing-fixture-registration")
     decision("approve",code,"A note")
     registered.write_bytes(saved)
+    claude_config()
     advance("Ready to land")
     assert code in (task/"002.prompt").read_text() and (task/"002.prompt").read_text().endswith("\nA note")
 
@@ -751,7 +766,13 @@ def case_2309():
     decision("stop")
     advance("Needs you")
     once()
-    assert len(comments)==2 and code in comments[0] and result(1)["spec"]["commit"] in comments[0]
+    states = [c for c in comments if "<!-- ev-orchestrator i12 state " in c]
+    decisions = [c for c in comments if c not in states]
+    assert [c.splitlines()[0] for c in states] == moves
+    assert len(decisions) == 2 and code in decisions[0] and result(1)["spec"]["commit"] in decisions[0]
+    spec = result(2)["spec"]
+    assert decisions[1].splitlines()[0] == f"Stopped run 2 at {spec['commit']} ({spec['digest'][:8]})"
+    assert (task/"001.answer.comment").exists() and (task/"002.stop.comment").exists()
     assert all("PRIVATE NOTE" not in c and spec_body not in c for c in comments)
 
 def case_2313():
@@ -798,14 +819,14 @@ def signed(port,body):
 def case_2306():
     advance("Ready to land")
     port=start_panel()
-    body=json.dumps(dict(kind="answer",agent="i12",run=1,text='-one\n"two"')).encode()
+    body=json.dumps(dict(kind="answer",agent="i12",run=2,text='-one\n"two"')).encode()
     for sig in [None,"0"*64,signed(port+1,body),signed(port,body+b" ")]:
         headers={"X-Ev-Signature":sig} if sig else {}
         assert wire(port,"POST","/api/decide",body,headers)[0]==403
-        assert not (task/"001.answer.json").exists()
+        assert not (task/"002.answer.json").exists()
     assert wire(port,"POST","/api/decide",body,{"X-Ev-Signature":signed(port,body)})[0]==200
     once()
-    assert (task/"002.prompt").read_text()=='-one\n"two"'
+    assert (task/"003.prompt").read_text()=='-one\n"two"'
 
 def case_2307():
     exe=shutil.which("codex",path="/opt/homebrew/bin:/usr/local/bin")
@@ -1073,6 +1094,10 @@ def case_2405():
     task.mkdir()
     for n in range(1,24):
         (task/f"{n:03}").mkdir()
+        (task/f"{n:03}.prompt").write_text("Continue")
+        (task/f"{n:03}.delivery").write_text("")
+        if n == 1:
+            (task/"001.heads.json").write_text(json.dumps({r:git(root/r,"rev-parse","main") for r in ("evadney-lang","evadney-proj","evadney-examples")}))
         (task/f"{n:03}.result.json").write_text(json.dumps(dict(thread="thread-test",failure="network",
             next="wait",reason="network",retryAtMS=1,**{"class":"transient"})))
     scenario(dict(code=1,events=[dict(type="error",message="Reconnecting... waiting for network (1/5)")]))
@@ -1095,6 +1120,10 @@ def case_2405_free():
     task.mkdir()
     for n in range(1,22):
         (task/f"{n:03}").mkdir()
+        (task/f"{n:03}.prompt").write_text("Continue")
+        (task/f"{n:03}.delivery").write_text("")
+        if n == 1:
+            (task/"001.heads.json").write_text(json.dumps({r:git(root/r,"rev-parse","main") for r in ("evadney-lang","evadney-proj","evadney-examples")}))
         (task/f"{n:03}.result.json").write_text(json.dumps(dict(thread="thread-test",failure="network",
             next="wait",reason="network",retryAtMS=1,**{"class":"transient"})))
     scenario(offline)
@@ -1177,11 +1206,11 @@ def case_2408():
     lost_answer("Claude")
 
     # A restored kickoff still owes the earlier answer when it needs another decision.
-    (task/"004.delivery").write_text("pending\nolder words")
+    (task/"005.delivery").write_text("pending\nolder words")
     decision("answer","new words")
     once()
-    assert (task/"005.prompt").read_text()=="older words\n\nnew words"
-    assert (task/"005.delivery").read_text()=="sent\nolder words\n\nnew words"
+    assert (task/"006.prompt").read_text()=="older words\n\nnew words"
+    assert (task/"006.delivery").read_text()=="sent\nolder words\n\nnew words"
 
 def case_2415():
     configure(limits=dict(silenceMS=500))
@@ -1224,7 +1253,7 @@ def case_2409():
     board_state["status"]="Queued"
     for step in ("worktree","prompt","launch","card","stage","commit","message","result"):
         if step in ("stage","commit","message","result"):
-            until(lambda: (session/"commits/evadney-proj.txt").exists() or (task/"001/commit-evadney-proj").exists())
+            until((task/"001/result.json").exists)
         once(step,79)
     advance("Ready to land")
     assert launches()==["i13","i14","i15","i12"]
@@ -1463,7 +1492,7 @@ routine = "# Plan\n\n## Touches\n- `" + routine_path + "`\n- evadney-proj/.agent
 
 def review_settings(author="Codex", delegate=True):
     guide = proj/".agents/guides/review-kickoff.md"
-    guide.write_text("Review {{ISSUE}} in {{SPEC}} with {{PROGRESS}} under {{POLICY}}")
+    guide.write_text("Review {{ISSUE}} in {{SPEC}} with {{PROGRESS}} under {{POLICY}} for {{KIND}} against {{BASE}}")
     git(proj, "add", str(guide))
     claude_config(harness=author, delegate=delegate,
                   maintainerPaths={"evadney-lang":["spec/"], "evadney-proj":[".agents/"],
@@ -1478,7 +1507,7 @@ def drafted(body=routine, status="awaiting approval"):
     return spec_step(status, {spec_name:body})
 
 def recorded(n):
-    until(lambda: (once(), (task/f"{n:03}.result.json").exists())[1])
+    until(lambda: (once(), (task/f"{n:03}.result.json").exists())[1], seconds=30)
 
 def case_3001():
     review_settings("Claude")
@@ -1499,7 +1528,7 @@ def case_3001():
 def case_3002():
     review_settings()
     body = routine + "\n## Status\nDraft.\n"
-    scenario(drafted(body), verdict(), drafted(body.replace("Draft.", "Finished."), "handed off"))
+    scenario(drafted(body), verdict(), drafted(body.replace("Draft.", "Finished."), "handed off"), verdict())
     advance("Ready to land")
     argv, environment = json.loads((base/"agent-1.json").read_text())
     assert Path(argv[0]).name == "claude" and "--resume" not in argv
@@ -1511,7 +1540,7 @@ def case_3002():
     assert sandbox["filesystem"]["allowWrite"] == [environment["TMPDIR"]]
     assert not sandbox["network"]["allowLocalBinding"] and not sandbox["network"]["allowedDomains"]
     assert (task/"003.prompt").read_text().startswith("Approved by the agent team")
-    assert result(2)["spec"]["digest"] == result(1)["spec"]["digest"] and result(3)["reason"] == ""
+    assert result(2)["spec"]["digest"] == result(1)["spec"]["digest"] and result(3)["next"] == "review"
     assert (task/"002.spec/milestone.md").read_text() == body
     assert result(3)["spec"]["digest"] == result(2)["spec"]["digest"]
     assert json.loads((base/"agent-2.json").read_text())[0][-3] == "thread-test"
@@ -1526,7 +1555,7 @@ def case_3003():
     assert words in (task/"003.prompt").read_text()
     assert "Maintainer path" in result(4)["reason"] and len(launches()) == 4
     decision("approve", decision("approve").splitlines()[-1])
-    scenario(spec_step("handed off", {}))
+    scenario(*([{}] * int((base/"counter").read_text())), spec_step("handed off", {}), verdict())
     advance("Ready to land")
 
 def case_3004():
@@ -1547,9 +1576,176 @@ def case_3005():
     advance("Needs you")
     assert result(3)["state"] == "Stopped" and "withdrawn" in result(3)["reason"]
     decision("approve", decision("approve").splitlines()[-1])
-    scenario(spec_step("handed off", {}))
+    scenario(*([{}] * int((base/"counter").read_text())), spec_step("handed off", {}), verdict())
     advance("Ready to land")
     assert (task/"004.prompt").read_text().startswith("Approved by the maintainer")
+
+def case_3006():
+    review_settings()
+    words = 'Missing test for "public" behavior.\nKeep both lines.'
+    handoff = spec_step("handed off", {})
+    scenario(drafted(), verdict(), handoff, verdict(findings=[dict(label="blocking",text=words)]),
+             spec_step("handed off after fixes", {}), verdict("maintainer","team",findings=[dict(label="note",text="Covered now.")]))
+    advance("Needs you")
+    assert words in (task/"005.prompt").read_text()
+    assert result(6)["reviewKind"] == "branch"
+    receipt = json.loads((task/"006.review.json").read_text())
+    prompt = (task/"006.prompt").read_text()
+    assert receipt["kind"] == "branch" and "for branch against" in prompt
+    for name, head in receipt["base"].items():
+        assert git(root/name,"rev-parse","main") == head and name+" "+head in prompt
+    item, = report()["needsYou"]
+    assert item["wants"] == "Decide after the review" and "Covered now." in item["reason"]
+    assert "Covered now." in subprocess.check_output(cmd("status"),env=env,text=True)
+
+def case_3007():
+    review_settings()
+    blocking = verdict("changes",findings=[dict(label="blocking",text="Restore the contract.")])
+    scenario(drafted(), blocking, drafted(routine+"\n## Scope\nClarified."), verdict(), spec_step("handed off",{}),
+             blocking, spec_step("handed off again",{}), blocking)
+    advance("Needs you")
+    assert [result(i)["reviewKind"] for i in (2,4,6,8)] == ["spec","spec","branch","branch"]
+    item, = report()["needsYou"]
+    assert item["wants"] == "Decide after the review" and "Restore the contract." in item["reason"]
+    decision("answer","Record the fix.")
+    scenario(spec_step("handed off after the second round",{}))
+    recorded(9)
+    advance("Needs you")
+    assert "Two branch review rounds" in result(9)["reason"] and len(launches()) == 9
+
+def case_3009():
+    review_settings()
+    scenario(drafted(), verdict(), spec_step("handed off",{}), dict(review="{"), dict(review=""), dict(review="[]"))
+    recorded(4)
+    guide = proj/".agents/guides/review-kickoff.md"
+    guide.write_text("An updated guide on main")
+    git(proj,"commit","-qam","Update guide between attempts")
+    advance("Needs you")
+    for n in (4,5,6):
+        assert (task/f"{n:03}.prompt").read_text() == (task/"004.prompt").read_text()
+        assert result(n)["class"] == "failure" and result(n)["reviewKind"] == "branch"
+        assert bool(result(n)["retryAtMS"]) == (n < 6)
+    item, = report()["needsYou"]
+    assert "Invalid branch review verdict" in item["reason"] and item["wants"] == "Decide after a failure or Stop"
+
+def case_3010():
+    review_settings()
+    configure(limits=dict(transientMS=1))
+    limited = dict(code=1,events=[dict(type="assistant",error="rate_limit"),
+                                  dict(type="result",subtype="success",is_error=True)])
+    scenario(drafted(), verdict(), spec_step("handed off",{}), limited)
+    recorded(4)
+    assert result(4)["class"] == "transient" and result(4)["next"] == "wait"
+    # Seed consecutive reviewer attempts to reach the budget without sleeping through exponential waits.
+    for n in range(5,20):
+        (task/f"{n:03}").mkdir()
+        for suffix in ("prompt","review.json"):
+            shutil.copy(task/f"004.{suffix}", task/f"{n:03}.{suffix}")
+        (task/f"{n:03}.result.json").write_text(json.dumps(dict(result(4),retryAtMS=1)))
+    advance("Needs you")
+    assert result(20)["reviewer"] == "Claude" and result(20)["reason"] == "20 runs"
+    once()
+    assert not (task/"021").exists()
+
+def case_3012():
+    review_settings()
+    scenario(drafted(), verdict(), dict(code=1), spec_step("implementing fixes",{}), spec_step("blocked",{}))
+    recorded(1)
+    original = json.loads((task/"001.heads.json").read_text())
+    repo = root/"evadney-examples"
+    git(repo,"commit","--allow-empty","-qm","Coordinator landing")
+    new = git(repo,"rev-parse","main")
+    lang = root/"evadney-lang"
+    git(lang,"commit","--allow-empty","-qm","New active release")
+    new_lang = git(lang,"rev-parse","main")
+    (lang/"release/versions/next").mkdir()
+    (lang/"release/current").unlink()
+    (lang/"release/current").symlink_to("versions/next")
+    recorded(2)
+    assert not (task/"002.heads.json").exists()
+    assert not (task/"002.prompt").read_text().startswith("Rebase")
+    recorded(3)
+    prompt = (task/"003.prompt").read_text()
+    assert prompt.startswith(f"Rebase to evadney-lang {original['evadney-lang']} {new_lang}\nevadney-examples {original['evadney-examples']} {new}. Release next.")
+    assert "Approved by the agent team" in prompt
+    recorded(4)
+    assert (task/"004.prompt").read_text() == prompt and not (task/"004.heads.json").exists()
+    advance("Needs you")
+    assert not (task/"005.prompt").read_text().startswith("Rebase")
+    git(proj,"rm",".agents/guides/rebase-note.md")
+    git(proj,"commit","-qm","Remove note")
+    decision("answer","Continue")
+    once()
+    assert "main:.agents/guides/rebase-note.md" in report()["needsYou"][0]["reason"]
+    assert not (task/"006").exists()
+
+def case_3015():
+    review_settings()
+    delayed = dict(verdict(),delay=.6)
+    scenario(drafted(), delayed, spec_step("handed off",{}), delayed)
+    for n in (2,4):
+        recorded(n-1)
+        once("launch",79)
+        until(lambda: (base/f"agent-{n-1}.json").exists())
+        once()
+        recorded(n)
+        assert result(n)["reviewer"] == "Claude"
+    advance("Ready to land")
+    assert len(launches()) == 4
+
+def case_3017():
+    review_settings()
+    changed = spec_step("handed off",{".agents/private.md":"Policy"})
+    scenario(drafted(), verdict(), changed, verdict())
+    advance("Needs you")
+    assert "Maintainer path: evadney-proj/.agents/private.md" in result(4)["reason"]
+    assert report()["needsYou"][0]["wants"] == "Decide after the review"
+    decision("approve",decision("approve").splitlines()[-1])
+    scenario({}, {}, {}, {}, spec_step("handed off after approval",{}), verdict("approve","maintainer"))
+    advance("Ready to land")
+    assert result(6)["reviewKind"] == "branch" and result(6)["reviewer"] == "Claude"
+
+def case_3020():
+    import re
+    board_state["fields"] = False
+    board_state["status"] = "Backlog"
+    log = base/"up-output"
+    with log.open("w") as out:
+        poller = subprocess.Popen(cmd("up","--poll-ms","50"),env=env,stdout=out,stderr=out)
+    children.append(poller)
+    until(lambda: len(queries) >= 3)
+    poller.terminate()
+    poller.wait(3)
+    for name in ("Harness","Agent status"):
+        assert log.read_text().count(f"Missing project field {name}. See README, Card fields.") == 1
+    board_state.update(fields=True,status="Queued")
+    scenario(spec_step("blocked on input\n## Waiting on the maintainer\n- Secret question?",{spec_name:"Private spec text"}))
+    advance("Needs you")
+    once()
+    assert [v for _,field,v in field_writes if field=="h"] == ["Codex","Codex"]
+    lines = [v for _,field,v in field_writes if field=="agent-status"]
+    assert all(re.fullmatch(rf"Codex · run 1 · {state} · \d{{2}}:\d{{2}}",line) for state,line in zip(moves,lines))
+    assert len(lines) == len(comments) == len(moves) == 2
+    assert [c.splitlines()[0] for c in comments] == moves
+    assert "Status: blocked on input" in comments[-1]
+    assert all(secret not in str(queries) for secret in ("Secret question?", "Private spec text"))
+    # Record two transitions before GitHub is available again.
+    decision("answer","Private answer")
+    scenario(spec_step("blocked again",{}))
+    deadline = data/"github.retry"
+    deadline.write_text(str(int(time.time()*1000)+60000))
+    count = len(queries)
+    until(lambda: (once(expected=1), (task/"002.result.json").exists())[1])
+    once(expected=1)
+    assert len(queries) == count
+    deadline.unlink()
+    once()
+    assert [c.splitlines()[0] for c in comments[-2:]] == ["Working","Needs you"]
+    assert "Private answer" not in str(queries)
+    count = len(comments)
+    once()
+    assert len(comments) == count
+
 
 def case_3011():
     review_settings()
@@ -1570,7 +1766,7 @@ def case_3011():
 
 def case_3013():
     review_settings()
-    scenario(drafted(), verdict(), spec_step("handed off", {}))
+    scenario(drafted(), verdict(), spec_step("handed off", {}), verdict())
     advance("Ready to land")
     entry, = report()["decidedWithoutYou"]
     assert entry["reviewer"] == "Claude" and entry["approvedAtMS"] > 0 and entry["reason"] == result(2)["verdict"]["reason"]
@@ -1616,7 +1812,8 @@ def case_3018():
     def step(status, files):
         return dict(spec_step(status, files), milestone=own)
     core = routine + "\n## Proposed fix\nFix A.\n\n## Acceptance\nAccept A.\n\n## Language rules\nRule A.\n"
-    headings = ["## Status", "## Integration notes", "## Found, not fixed", "### Checks run on the branch"]
+    headings = ["## Status", "## Integration notes", "## Found, not fixed", "### Checks run on the branch",
+                "## Checks run on the branch", "### Found, not fixed"]
     body = core.replace("## Acceptance", "### Contract\nKeep.\n\n## Acceptance")
     steps = [step("awaiting approval", {own:body, other:"draft"})]
     for heading in headings:

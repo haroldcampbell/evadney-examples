@@ -30,6 +30,12 @@ A Codex agent can read the arguments and environment of your other programs, and
 
 Control-C stops polling. Agents keep running. Restart `up` to collect their results. To stop an agent, move its card to Backlog while `up` is running. Its worktree stays in place.
 
+## Card fields
+
+In the GitHub project’s table view, choose **+** at the right of the column headers and select **New field**. Add **Harness** as a single-select field with options **Codex** and **Claude**. Add **Agent status** as a text field. If either field is missing, `up` names it once per start. It uses the fields that exist.
+
+On each task state change, `up` sets Harness and writes a line such as `Codex · run 3 · Needs you · 14:05` to Agent status using local time. The issue comment contains the state and the progress file’s one-line `Status:` when available. Approvals and Stops also get separate issue comments. An approval records the code and spec commit. A Stop records the run and, when available, the spec commit and digest prefix. Keep the progress status line suitable for the board. Questions, review findings and approval notes stay local. During a GitHub cooldown, the data folder keeps the state changes and their local times for delivery when the board is available.
+
 ## Run failures
 
 A crash, a two-hour timeout, 100 MiB of output or 15 minutes of silence counts as an ordinary failure. The first two failures retry after 10 and 20 seconds. The third needs you. Usage limits, overload and lost network connections use the reported reset time when available, otherwise a five-minute wait that doubles to an hour. Each failure class keeps its own count until a successful run or a maintainer decision. The 20-run limit also applies while retrying. Sign-in, billing and model refusals need you immediately. Answering starts the counts again.
@@ -73,7 +79,7 @@ Open http://127.0.0.1:8765/ for the screen. Use `--port N` for another port. Sta
 
 ## VS Code
 
-At startup, `up` checks `code --list-extensions` once on the configured path while polling continues. If the panel is missing, it prints an installation hint. Install the panel to approve or answer with a click.
+At startup, `up` looks for a directory matching `~/.vscode/extensions/evadney-language.ev-orchestrator-*`. If the panel is missing, it prints an installation hint. Install the panel to approve or answer with a click.
 
 Install locally by packaging from ev-orchestrator/vscode:
 
@@ -111,12 +117,25 @@ ev test --fixtures . --shard 2/2 ev-orchestrator/tests
 
 ## Spec review and delegated approval
 
-When the author reports “awaiting approval” with a committed spec, the next run starts a fresh session on the other harness. Configure both harnesses and commit `.agents/guides/review-kickoff.md` on the project’s `main`. Its placeholders are `{{ISSUE}}`, `{{SPEC}}`, `{{PROGRESS}}` and `{{POLICY}}`. Missing settings, a version mismatch or a missing guide sends the spec to Needs you. Reviews use the task’s run budget and the existing retry and backoff rules. Codex reviews read-only. Claude reviews with Read, Glob, Grep and Bash, with a private temporary directory outside the data folder and worktrees and local binding disabled.
+When the author reports “awaiting approval” with a committed spec, the next run starts a fresh session on the other harness. Configure both harnesses and commit `.agents/guides/review-kickoff.md` on the project’s `main`. Its placeholders are `{{ISSUE}}`, `{{SPEC}}`, `{{PROGRESS}}`, `{{POLICY}}`, `{{KIND}}` (spec or branch) and `{{BASE}}` (the repository names and main commit IDs). Missing settings, a version mismatch or a missing guide sends the spec to Needs you. Reviews use the task’s run budget and the existing retry and backoff rules. Codex reviews read-only. Claude reviews with Read, Glob, Grep and Bash, with a private temporary directory outside the data folder and worktrees and local binding disabled.
 
 List the planned paths under `## Touches` in the milestone Markdown named by the progress file. Use one repository-prefixed path per bullet, optionally in backticks. In `main:.agents/orchestrator.json`, `maintainerPaths` maps each of the three repositories to an array. Matching ignores ASCII letter case. A trailing slash covers a directory, a filename matches that exact repository-relative path, and `**/ev.json` matches that filename at any depth. The project’s `.agents/` rule exempts the task’s own progress file. Missing policy, missing or malformed Touches, and unknown repositories require the maintainer.
 
 With `delegate` omitted or false, each reviewed spec goes to Needs you with the reason and findings. With `delegate: true`, a team-class approval for routine paths continues the author. A request for changes sends the findings to the author once. After two completed reviews, remaining issues need you. A changed spec digest invalidates a team approval. Stop withdraws an active team approval and returns the spec for maintainer approval.
 
-**Decided without you** in the panel, terminal status and JSON (`decidedWithoutYou`) lists team approvals with reviewer, reason and time. The numbered review result records the verdict. Its matching `.review.json` launch receipt, `.team.json` approval and `.spec/` snapshot live in the data folder. Handoff still uses the existing Ready to land checks.
+**Decided without you** in the panel, terminal status and JSON (`decidedWithoutYou`) lists team approvals with reviewer, reason and time. The numbered review result records the verdict. Its matching `.review.json` launch receipt, `.team.json` approval and `.spec/` snapshot live in the data folder.
 
 **Agents run by hand** lists progress only while the corresponding worktree exists. These entries show the status and Updated time and have no controls. In JSON they appear under `agentsRunByHand`. Needs you labels each item “Approve the spec”, “Answer a question”, or “Decide after a failure or Stop”. Ready to land says “Land it”. Terminal status uses the same labels, available as `wants` in JSON. An old approval covering the whole bugs folder requires fresh approval when its digest differs from the single-file spec.
+
+
+## Branch review
+
+Once the handoff checks pass, a fresh reviewer session on the other harness reads the branch diff against the three recorded main commits. For team-approved work, `up` checks the actual changed paths against `maintainerPaths`, including removals and both sides of a rename. A maintainer-approved task goes through the same review with the path check skipped.
+
+The panel and both forms of `status` show the review reason and findings. A `maintainer` branch verdict goes directly to **Needs you**. For `approve` and `changes`, notes alone can go straight to **Ready to land**. A blocking finding on the first branch review goes back to the author. Blocking findings after the second review, or a maintainer path on team-approved work, appear under **Needs you** with **Decide after the review**. Spec and branch reviews each get up to two completed rounds. Invalid verdicts and usage limits follow the run failure rules above. Reviewer attempts count toward the 20-run budget. Restarting `up` collects a reviewer’s existing job.
+
+## When main moves
+
+Commit `.agents/guides/rebase-note.md` on the project’s `main`. Each fresh author prompt has a sibling `NNN.heads.json` mapping repository names to commit IDs. The kickoff records the commits used for the worktrees. On subsequent author turns, a change to any recorded head prefixes the prompt with the guide. `{{HEADS}}` expands to one line per moved repository with its name, old head and new head. `{{RELEASE}}` is the active release ID from the main language checkout. A missing guide when the note is due sends the task to **Needs you**.
+
+An ordinary retry resends its recorded prompt, including any note. The next fresh author turn compares against the most recent recorded author heads. Reviewer prompts use their own diff bases. A Part 1 data folder may require restarting the task because its prompts lack head records and its review receipts lack the review kind.

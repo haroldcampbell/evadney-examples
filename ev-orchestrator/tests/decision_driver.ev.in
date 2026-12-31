@@ -123,9 +123,21 @@ fn policy() {
 	for var i = 0; i < len(bad); i ++ { check(review.Parse(bad[i]).Kind != json.Kind.Object)}
 }
 
+fn TestBranchPolicy() {
+	let verdict = review.Parse("{\"verdict\":\"maintainer\",\"class\":\"maintainer\",\"reason\":\"Reviewed\",\"findings\":[{\"label\":\"note\",\"text\":\"Keep this note.\"}]}")
+	check(review.Branch(verdict, 2, "").Kind == "Needs you")
+	check(text.Contains(review.Branch(verdict, 1, "Protected path").Reason, "Keep this note."))
+	let blocking = review.Parse("{\"verdict\":\"approve\",\"class\":\"team\",\"reason\":\"Reviewed\",\"findings\":[{\"label\":\"blocking\",\"text\":\"Restore the contract.\"}]}")
+	check(review.Branch(blocking, 1, "").Kind == "continue")
+	check(review.Branch(blocking, 2, "").Kind == "Needs you")
+	let paths, parsed = json.Parse("{\"evadney-proj\":[\".agents/\"]}", json.DefaultLimits())
+	check(review.DiffPaths("evadney-proj", ".agents/tasks/i12-progress.md\x00docs/new file.md\x00", "i12", paths) == "")
+	check(review.DiffPaths("evadney-proj", "docs/test.md\x00.agents/old.md\x00", "i12", paths) == "Maintainer path: evadney-proj/.agents/old.md")
+}
+
 fn fail(message text) { cli.Err(message + "\n"); cli.Exit(1)}
 fn check(ok bool) { if ! ok { fail("settings or decision assertion failed")}}
 fn main() -> i32 {
-	if cli.Args()[0] == "settings" { TestSettingsStrict()} else if cli.Args()[0] == "review" { policy()} else { TestV2C2203()}
+	if cli.Args()[0] == "branch" { TestBranchPolicy()} else if cli.Args()[0] == "settings" { TestSettingsStrict()} else if cli.Args()[0] == "review" { policy()} else { TestV2C2203()}
 	return 0
 }

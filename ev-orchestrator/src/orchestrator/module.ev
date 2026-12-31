@@ -256,7 +256,13 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 						item.Status = "Spec awaiting approval"; item.Reason = "Team approval withdrawn. Spec awaiting maintainer approval."; report.NeedsYou = append(report.NeedsYou, item); continue
 					}
 					let problem, failedStart = fs.ReadText(folder + ".review.problem", 65536)
-					if failedStart == fs.ReadStatus.Ok{ item.Status = "Spec awaiting approval"; item.Reason = problem; report.NeedsYou = append(report.NeedsYou, item); continue}
+					let kind = decisions.StringField(result, "reviewKind")
+					if failedStart == fs.ReadStatus.Ok{
+						if kind == "spec" && decisions.StringField(result, "next") == "review" { item.Status = "Spec awaiting approval"}
+						item.Reason = problem
+						report.NeedsYou = append(report.NeedsYou, item)
+						continue
+					}
 					let state, exists = json.Field(result, "state")
 					if exists == json.Status.Ok && state.Scalar == "Stopped" && decisions.StringField(result, "class") != "failure" && decisions.StringField(result, "reason") != "You stopped it" { if item.OpenQuestion{ report.NeedsYou = append(report.NeedsYou, item)}; continue}
 					item.Reason = failure.Scalar
@@ -266,12 +272,19 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 						if next.Scalar == "Ready to land" && ! taskLanded(item, landed) {
 							item.Reason = reason.Scalar
 							let blocked, stuck = fs.ReadText(path.Join(task, "landing.problem"), 65536)
-							if stuck == fs.ReadStatus.Ok && blocked != "" { item.Reason = "Can't land: " + blocked}
+							if stuck == fs.ReadStatus.Ok && blocked != "" { item.Reason += "\nCan't land: " + blocked}
 							report.ReadyToLand = append(report.ReadyToLand, item); continue}
 						let date, exists = json.Field(result, "retryAtMS")
 						let until, ok = json.I64(date)
 						if next.Scalar == "wait" && until > 0 && ! item.Pending{ item.RetryAtMS = until; item.Reason = "Retry: " + failure.Scalar; report.Waiting = append(report.Waiting, item); continue}
-						if next.Scalar == "Needs you" { if decisions.StringField(result, "reviewDecision") != "" || text.HasPrefix(reason.Scalar, "Spec scope changed:") { item.Status = "Spec awaiting approval"}; item.Reason = reason.Scalar; report.NeedsYou = append(report.NeedsYou, item); continue}
+						if next.Scalar == "Needs you" {
+							let decision = decisions.StringField(result, "reviewDecision")
+							if decision == "branch" { item.Wants = "Decide after the review"}
+							if kind != "branch" && (decision != "" || text.HasPrefix(reason.Scalar, "Spec scope changed:")) { item.Status = "Spec awaiting approval"}
+							item.Reason = reason.Scalar
+							report.NeedsYou = append(report.NeedsYou, item)
+							continue
+						}
 						if next.Scalar == "wait" || next.Scalar == "continue" || next.Scalar == "review" { item.Reason = reason.Scalar; report.Working = append(report.Working, item); continue}
 					}
 				}
@@ -283,6 +296,7 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 	for var i = 0; i < len(report.NeedsYou); i ++ {
 		let item = report.NeedsYou[i]
 		let status, ok = text.LowerASCII(item.Status)
+		if item.Wants != "" { continue}
 		var wants = "Decide after a failure or Stop"
 		if item.Code != "" && (text.Contains(status, "awaiting approval") || item.Changed != "") { wants = "Approve the spec"} else if text.HasPrefix(status, "blocked") || item.OpenQuestion{ wants = "Answer a question"}
 		report.NeedsYou[i].Wants = wants

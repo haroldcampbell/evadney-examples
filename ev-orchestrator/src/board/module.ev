@@ -29,6 +29,9 @@ type Card struct {
 }
 type Snapshot struct {
 	Project text
+	HarnessField text
+	StatusTextField text
+	HarnessOptions map[text] text
 	Field text
 	Options map[text] text
 	Cards[] Card
@@ -111,7 +114,7 @@ fn request(c Client, query text, variables text) -> (json.Value, text) {
 }
 
 fn pageQuery() -> text {
-	return "query($owner:String!,$number:Int!,$after:String){user(login:$owner){projectV2(number:$number){id public closed field(name:\"Status\"){... on ProjectV2SingleSelectField{id options{id name}}} items(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived afterIssues:fieldValueByName(name:\"After\"){... on ProjectV2ItemFieldTextValue{text}} harness:fieldValueByName(name:\"Harness\"){... on ProjectV2ItemFieldSingleSelectValue{name}} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title state author{login} repository{nameWithOwner}}}}}}}}"
+	return "query($owner:String!,$number:Int!,$after:String){user(login:$owner){projectV2(number:$number){id public closed harnessField:field(name:\"Harness\"){... on ProjectV2SingleSelectField{id options{id name}}} agentStatus:field(name:\"Agent status\"){... on ProjectV2Field{id dataType}} field(name:\"Status\"){... on ProjectV2SingleSelectField{id options{id name}}} items(first:50,after:$after){pageInfo{hasNextPage endCursor} nodes{id isArchived afterIssues:fieldValueByName(name:\"After\"){... on ProjectV2ItemFieldTextValue{text}} harness:fieldValueByName(name:\"Harness\"){... on ProjectV2ItemFieldSingleSelectValue{name}} status:fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}} content{__typename ... on Issue{id number title state author{login} repository{nameWithOwner}}}}}}}}"
 }
 
 fn schema(project json.Value, snapshot mut Snapshot) -> text {
@@ -121,6 +124,15 @@ fn schema(project json.Value, snapshot mut Snapshot) -> text {
 	if publicValue.Truth || closed.Truth{ return "settings: choose an open, private board"}
 	let field = member(project, "field")
 	snapshot.Project = stringField(project, "id")
+	let harness = member(project, "harnessField")
+	snapshot.HarnessField = stringField(harness, "id")
+	snapshot.HarnessOptions = make(map[text] text)
+	let choices = member(harness, "options")
+	for var i = 0; i < len(choices.Values); i ++ {
+		snapshot.HarnessOptions[stringField(choices.Values[i], "name")] = stringField(choices.Values[i], "id")
+	}
+	let agentStatus = member(project, "agentStatus")
+	if stringField(agentStatus, "dataType") == "TEXT" { snapshot.StatusTextField = stringField(agentStatus, "id")}
 	snapshot.Field = stringField(field, "id")
 	if snapshot.Project == "" || snapshot.Field == "" { return "settings: configure the board Status field"}
 	snapshot.Options = make(map[text] text)
@@ -230,8 +242,25 @@ fn Allowed(c Client, login text) -> bool {
 }
 
 fn Move(c Client, snapshot Snapshot, card Card, status text) -> text {
-	let query = "mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{singleSelectOptionId:$option}}){projectV2Item{id}}}"
-	let variables = "{\"project\":" + quoted(snapshot.Project) + ",\"item\":" + quoted(card.ID) + ",\"field\":" + quoted(snapshot.Field) + ",\"option\":" + quoted(snapshot.Options[status]) + "}"
+	return setField(c, snapshot, card, snapshot.Field, snapshot.Options[status], false)
+}
+
+fn CardFields(c Client, snapshot Snapshot, card Card, harness text, line text) -> text {
+	if snapshot.HarnessField != "" && (harness == "Codex" || harness == "Claude") {
+		let option = snapshot.HarnessOptions[harness]
+		if option == "" { return "Missing Harness option " + harness + ". See README, Card fields."}
+		let problem = setField(c, snapshot, card, snapshot.HarnessField, option, false)
+		if problem != "" { return problem}
+	}
+	if snapshot.StatusTextField != "" { return setField(c, snapshot, card, snapshot.StatusTextField, line, true)}
+	return ""
+}
+
+fn setField(c Client, snapshot Snapshot, card Card, field text, value text, plain bool) -> text {
+	var property = "singleSelectOptionId"
+	if plain { property = "text"}
+	let query = "mutation($project:ID!,$item:ID!,$field:ID!,$option:String!){updateProjectV2ItemFieldValue(input:{projectId:$project,itemId:$item,fieldId:$field,value:{" + property + ":$option}}){projectV2Item{id}}}"
+	let variables = "{\"project\":" + quoted(snapshot.Project) + ",\"item\":" + quoted(card.ID) + ",\"field\":" + quoted(field) + ",\"option\":" + quoted(value) + "}"
 	let data, problem = request(c, query, variables)
 	if problem != "" { return problem}
 	if stringField(member(member(data, "updateProjectV2ItemFieldValue"), "projectV2Item"), "id") != card.ID{ return "invalid board update response"}

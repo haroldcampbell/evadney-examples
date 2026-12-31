@@ -107,3 +107,12 @@ fn TestV3C3014() { integration("3014")}
 fn TestV3C3016() { integration("3016")}
 fn TestV3C3018() { integration("3018")}
 fn TestV3C3019() { integration("3019")}
+fn TestBranchPolicy() { direct("branch")}
+fn TestV3C3006() { integration("3006")}
+fn TestV3C3007() { integration("3007")}
+fn TestV3C3009() { integration("3009")}
+fn TestV3C3010() { integration("3010")}
+fn TestV3C3012() { integration("3012")}
+fn TestV3C3015() { integration("3015")}
+fn TestV3C3017() { integration("3017")}
+fn TestV3C3020() { integration("3020")}
