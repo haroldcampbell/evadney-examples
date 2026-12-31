@@ -1,5 +1,6 @@
 module decisions
 use commits
+use review
 use std.process
 use progress
 use runs
@@ -12,6 +13,8 @@ use std.text
 use std.time
 
 type Spec struct {
+	Target text
+	Milestone text
 	Folder text
 	Commit text
 	Digest text
@@ -28,7 +31,7 @@ fn StringField(v json.Value, name text) -> text {
 }
 
 fn Summary(s Spec) -> json.Value{
-	return json.Value{ Kind: json.Kind.Object, Names: [] text { "folder", "commit", "digest", "problem", "files"}, Values: [] json.Value{ runs.String(s.Folder), runs.String(s.Commit), runs.String(s.Digest), runs.String(s.Problem), json.Value{ Kind: json.Kind.Object, Names: s.Names, Values: s.Hashes}}}
+	return json.Value{ Kind: json.Kind.Object, Names: [] text { "target", "folder", "commit", "digest", "problem", "files"}, Values: [] json.Value{ runs.String(s.Target), runs.String(s.Folder), runs.String(s.Commit), runs.String(s.Digest), runs.String(s.Problem), json.Value{ Kind: json.Kind.Object, Names: s.Names, Values: s.Hashes}}}
 }
 
 fn sha(value text) -> text {
@@ -50,10 +53,10 @@ fn fenceMarker(line text) -> text {
 	return line[: n]
 }
 
-fn normalized(lines[] text) -> text {
+fn normalized(lines[] text, bug bool) -> text {
 	var kept = [] text {}
 	var fence = ""
-	var skip = false
+	var excludedLevel i64 = 0
 	for var i = 0; i < len(lines); i ++ {
 		var line = lines[i]
 		var start i64 = 0
@@ -65,12 +68,14 @@ fn normalized(lines[] text) -> text {
 		} else if marker != "" && (marker[0] != 96 || ! text.Contains(content[len(marker):], marker[: 1])) { fence = marker} else {
 			var level i64 = 0
 			for level < len(content) && content[level] == '#' { level ++}
-			if level > 0 && level <= 2 && (level == len(content) || text.IsASCIISpace(content[level])) {
+			if level > 0 && level <= 3 && (excludedLevel == 0 || level <= excludedLevel) && (level == len(content) || text.IsASCIISpace(content[level])) {
 				var title = text.Trim(content[level:])
 				var end = len(title)
 				for end > 0 && title[end - 1] == '#' { end --}
 				if end > 0 && end < len(title) && text.IsASCIISpace(title[end - 1]) { title = text.TrimRight(title[: end])}
-				skip = level == 2 && title == "Status"
+				excludedLevel = 0
+				if level == 2 && (title == "Status" || bug && (title == "Integration notes" || title == "Found, not fixed")) { excludedLevel = 2}
+				if bug && level == 3 && title == "Checks run on the branch" { excludedLevel = 3}
 			}
 			if i < 12 && (text.HasPrefix(content, "**Status:") || text.HasPrefix(content, "**Status**:")) { continue}
 			let trimmed = text.TrimLeft(line)
@@ -87,9 +92,20 @@ fn normalized(lines[] text) -> text {
 				}
 			}
 		}
-		if ! skip { kept = append(kept, line); if i + 1 < len(lines) { kept = append(kept, "\n")}}
+		if excludedLevel == 0 { kept = append(kept, line); if i + 1 < len(lines) { kept = append(kept, "\n")}}
 	}
 	let result, ok = text.JoinBounded(kept, 262144)
+	if bug {
+		// Appending a record section commonly adds a blank separator at EOF.
+		var end = len(result)
+		for end > 0 && result[end - 1] == '\n' {
+			end --
+			if end > 0 && result[end - 1] == '\r' { end --}
+		}
+		if end == 0 { return ""}
+		if end < len(result) && result[end] == '\r' { return result[: end + 2]}
+		return result[: end] + "\n"
+	}
 	return result
 }
 
@@ -121,11 +137,17 @@ fn Snapshot(grant authority.Capability, root text, agent text) -> Spec{
 	if ! text.HasPrefix(milestone, "specs/") || ! safePath(milestone) { s.Problem = "Milestone must name a file under specs/"; return s}
 	let folder = path.Dir(milestone)
 	s.Folder = folder
+	s.Target = folder
+	var tree = [] text { "ls-tree", "-r", "-z", s.Commit + ":" + folder}
+	if folder == "specs/bugs" {
+		s.Target = milestone
+		tree = [] text { "--literal-pathspecs", "ls-tree", "-z", s.Commit + ":" + folder, "--", path.Base(milestone)}
+	}
 	let committed, missing = commits.Git(grant, repo, [] text { "show", s.Commit + ":" + file})
 	var uncommitted = missing != "" || progress.Parse(agent, committed).Milestone != milestone
 	let physical, resolved = fs.ResolvePath(path.Join(repo.Work, folder))
 	if resolved != fs.Status.Ok || physical != path.Join(repo.Work, folder) { return s}
-	let changes, failed = commits.Git(grant, repo, [] text { "--literal-pathspecs", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored", "--ignore-submodules=all", "--", folder})
+	let changes, failed = commits.Git(grant, repo, [] text { "--literal-pathspecs", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--ignored", "--ignore-submodules=all", "--", s.Target})
 	if failed != "" { return s}
 	let dirty, parsed = text.Split(changes, "\x00", 513)
 	if parsed != text.EditStatus.Ok{ return s}
@@ -135,7 +157,7 @@ fn Snapshot(grant authority.Capability, root text, agent text) -> Spec{
 		if len(row) <4 { return s}
 		if covered(row[3:]) { uncommitted = true}
 	}
-	let listing, wrong = commits.Git(grant, repo, [] text { "ls-tree", "-r", "-z", s.Commit + ":" + folder})
+	let listing, wrong = commits.Git(grant, repo, tree)
 	if wrong != "" { return s}
 	let rows, split = text.Split(listing, "\x00", 513)
 	if split != text.EditStatus.Ok{ return s}
@@ -154,12 +176,12 @@ fn Snapshot(grant authority.Capability, root text, agent text) -> Spec{
 		if invalid != "" || len(body)> 262144 || total > 786432 || ! text.ValidUTF8(body) { return s}
 		let lines, ok = text.Split(body, "\n", 65536)
 		if ok != text.EditStatus.Ok{ return s}
-		let norm = normalized(lines)
+		let norm = normalized(lines, s.Target != s.Folder)
 		framed += sized(name) + sized(norm)
 		s.Names = append(s.Names, name)
 		s.Contents = append(s.Contents, body)
 		s.Hashes = append(s.Hashes, runs.String(sha(norm)))
-		if folder + "/" + name == milestone { found = true}
+		if folder + "/" + name == milestone { found = true; s.Milestone = body}
 	}
 	if ! found { return s}
 	s.Digest = sha(framed)
@@ -185,10 +207,24 @@ fn Latest(task text) -> i64 {
 	return n
 }
 
+// A maintainer approval can cover a newer snapshot than the run result.
+fn ValidApproval(folder text, answer json.Value, result json.Value) -> bool {
+	let spec, found = json.Field(answer, "spec")
+	let digest = StringField(spec, "digest")
+	let files, listed = json.Field(spec, "files")
+	let copy, saved = fs.Metadata(folder + ".spec")
+	if result.Kind != json.Kind.Object || saved != fs.Status.Ok || copy.Kind != fs.Kind.Directory || len(digest) != 64 || len(files.Names) == 0 { return false}
+	return StringField(answer, "code") == digest[: 8] && StringField(answer, "folder") == StringField(spec, "folder") && StringField(answer, "commit") == StringField(spec, "commit") && StringField(spec, "problem") == ""
+}
+
 fn Prompt(v json.Value) -> text {
-	if StringField(v, "kind") != "approve" { return StringField(v, "text")}
+	if StringField(v, "kind") == "answer" { return StringField(v, "text")}
+	if StringField(v, "kind") != "approve" { return ""}
 	let note = StringField(v, "text")
-	var prompt = "Approved by the maintainer " + StringField(v, "folder") + " " + StringField(v, "code")
+	let spec, found = json.Field(v, "spec")
+	var target = StringField(spec, "target")
+	if target == "" { target = StringField(v, "folder")}
+	var prompt = "Approved by the maintainer " + target + " " + StringField(v, "code")
 	if note != "" { prompt += "\n" + note}
 	return prompt
 }
@@ -213,7 +249,7 @@ fn clearCopy(dir text) -> bool {
 	return true
 }
 
-fn saveCopy(dir text, s Spec) -> text {
+fn SaveCopy(dir text, s Spec) -> text {
 	let made = runs.PrivateDir(dir)
 	if made != "" { return made}
 	if ! clearCopy(dir) { return "could not clear incomplete spec copy"}
@@ -256,7 +292,7 @@ fn Apply(grant authority.Capability, root text, data text, agent text, expected 
 fn finishStop(grant authority.Capability, folder text) -> text {
 	let report = process.StopJob(grant, folder, 8000)
 	if report.State == process.JobState.Unknown || report.State == process.JobState.Running{ return "stop recorded; up will retry"}
-	return ""
+	return runs.CleanReviewScratch(grant, folder)
 }
 
 // The command may die after publishing the stop. Recovery depends only on
@@ -288,13 +324,16 @@ fn applyLocked(grant authority.Capability, root text, agent text, folder text, k
 	let result, invalid = ReadDecision(folder + ".result.json")
 	if invalid != "" { return "", invalid}
 	if kind == "stop" {
-		if result.Kind != json.Kind.Invalid || process.CheckJob(grant, folder).State != process.JobState.Running{ return "", "run is not working"}
+		let running = result.Kind == json.Kind.Invalid && process.CheckJob(grant, folder).State == process.JobState.Running
+		if ! running && ActiveTeamRun(path.Dir(folder), Latest(path.Dir(folder))) == 0 { return "", "run is not working"}
 		let stopProblem = publish(folder + ".stop.json", json.Value{ Kind: json.Kind.Object, Names: [] text { "kind"}, Values: [] json.Value{ runs.String("stop")}})
 		if stopProblem != "" { return "", stopProblem}
 		runs.Boundary("stop-file")
-		return "", finishStop(grant, folder)
+		if running { return "", finishStop(grant, folder)}; return "", ""
 	}
-	if StringField(result, "next") != "Needs you" && StringField(result, "next") != "Ready to land" { return "", "run is not waiting for a decision"}
+	let stopped, stop = fs.Metadata(folder + ".stop.json")
+	let problemFile, failedStart = fs.Metadata(folder + ".review.problem")
+	if stop != fs.Status.Ok && failedStart != fs.Status.Ok && StringField(result, "next") != "Needs you" && StringField(result, "next") != "Ready to land" { return "", "run is not waiting for a decision"}
 	let prior, bad = ReadDecision(folder + ".answer.json")
 	if bad != "" || prior.Kind != json.Kind.Invalid{ return "", "run already has an answer"}
 	if len(note) > 16384 || ! text.ValidUTF8(note) || text.Contains(note, "\x00") { return "", "provide up to 16 KiB of UTF-8 without NUL"}
@@ -302,19 +341,19 @@ fn applyLocked(grant authority.Capability, root text, agent text, folder text, k
 	if kind == "answer" {
 		let lower, ok = text.LowerASCII(text.Trim(note))
 		if lower == "" || lower == "-" { return "", "provide an answer other than a lone dash"}
-		if lower == "approve" || text.HasPrefix(lower, "approved by the maintainer") { return "", "use approve with the displayed code"}
+		if lower == "approve" || text.HasPrefix(lower, "approved by the agent team") || text.HasPrefix(lower, "approved by the maintainer") { return "", "use approve with the displayed code"}
 	} else {
 		let s = Snapshot(grant, root, agent)
 		if s.Problem != "" { return "", s.Problem}
 		let summary = Summary(s)
 		let short = s.Digest[: 8]
 		if code == "" {
-			var preview = s.Folder
-			for var i = 0; i < len(s.Names); i ++ { preview += "\n" + s.Names[i]}
+			var preview = s.Target
+			for var i = 0; s.Target == s.Folder && i < len(s.Names); i ++ { preview += "\n" + s.Names[i]}
 			return preview + "\n" + short, ""
 		}
 		if code != short { return "", "spec changed or incorrect approval code"}
-		let problem = saveCopy(folder + ".spec", s)
+		let problem = SaveCopy(folder + ".spec", s)
 		if problem != "" { return "", problem}
 		decision.Names = append(decision.Names, "code", "folder", "commit", "spec")
 		decision.Values = append(decision.Values, runs.String(code), runs.String(s.Folder), runs.String(s.Commit), summary)
@@ -324,11 +363,27 @@ fn applyLocked(grant authority.Capability, root text, agent text, folder text, k
 	return "", problem
 }
 
+fn FolderWideBugApproval(old json.Value, current json.Value) -> bool {
+	let target = StringField(current, "target")
+	let prior = StringField(old, "target")
+	return path.Dir(target) == "specs/bugs" && StringField(old, "folder") == "specs/bugs" && (prior == "" || prior == "specs/bugs")
+}
+
+fn SameScope(old json.Value, current json.Value) -> bool {
+	return !FolderWideBugApproval(old, current) && StringField(old, "folder") == StringField(current, "folder") && StringField(old, "digest") == StringField(current, "digest")
+}
+
 fn Changed(old json.Value, current json.Value) -> [] text {
 	var changed = [] text {}
 	let before, a = json.Field(old, "files")
 	let after, b = json.Field(current, "files")
 	let moved = StringField(old, "folder") != StringField(current, "folder")
+	let target = StringField(current, "target")
+	if ! moved && path.Dir(target) == "specs/bugs" {
+		let name = path.Base(target)
+		if StringField(old, "target") != target || StringField(before, name) != StringField(after, name) { return[] text { name}}
+		return changed
+	}
 	for var i = 0; i < len(before.Names); i ++ {
 		let name = before.Names[i]
 		if moved || StringField(before, name) != StringField(after, name) { changed = append(changed, name)}
@@ -337,4 +392,53 @@ fn Changed(old json.Value, current json.Value) -> [] text {
 		if StringField(before, after.Names[i]) == "" { changed = append(changed, after.Names[i])}
 	}
 	return changed
+}
+
+// The approval and verdict share an atomic result. The independent launch
+// receipt binds that result to a reviewer and the digest it was asked to read.
+fn Team(folder text, result json.Value, author text) -> bool {
+	if StringField(result, "reviewDecision") != "team" || StringField(result, "reviewer") != review.Other(author) || StringField(result, "state") != "Exited" || StringField(result, "failure") != "" { return false}
+	let launch, bad = ReadDecision(folder + ".review.json")
+	let spec, seen = json.Field(result, "spec")
+	let verdict, parsed = json.Field(result, "verdict")
+	let digest = StringField(spec, "digest")
+	if bad != "" || len(digest) != 64 || digest != StringField(launch, "digest") { return false}
+	if StringField(launch, "reviewer") != review.Other(author) || StringField(verdict, "verdict") != "approve" || StringField(verdict, "class") != "team" { return false}
+	let approval, invalid = ReadDecision(folder + ".team.json")
+	let stamp, hasTime = json.Field(result, "approvedAtMS")
+	let approvedAt, numeric = json.I64(stamp)
+	let completed, unreadable = ReadDecision(path.Join(folder, "result.json"))
+	let started, hasStart = json.Field(completed, "startedAt")
+	let code, hasCode = json.Field(completed, "exitCode")
+	let finished, hasEnd = json.Field(completed, "endedAt")
+	let end, validEnd = json.I64(finished)
+	if invalid != "" || unreadable != "" || numeric != json.Status.Ok || validEnd != json.Status.Ok || end <= 0 || approvedAt < end || code.Scalar != "0" { return false}
+	let job, missing = ReadDecision(path.Join(folder, "job.json"))
+	let launched, hasLaunch = json.Field(job, "startedAt")
+	if missing != "" || launched.Kind != json.Kind.Number || launched.Scalar != started.Scalar || StringField(approval, "jobStartedAt") != started.Scalar{ return false}
+	if StringField(approval, "kind") != "team" || StringField(approval, "approvedAtMS") != stamp.Scalar || StringField(approval, "digest") != digest { return false}
+	return StringField(approval, "reviewer") == review.Other(author) && StringField(approval, "reason") == StringField(verdict, "reason")
+}
+
+fn ActiveTeamRun(task text, n i64) -> i64 {
+	let author, pinned = fs.ReadText(path.Join(task, "harness"), 256)
+	for var i = n; i > 0; i -- {
+		let folder = runs.Folder(task, i)
+		let stopped, stop = fs.Metadata(folder + ".stop.json")
+		let answered, invalid = ReadDecision(folder + ".answer.json")
+		if stop == fs.Status.Ok || StringField(answered, "kind") == "approve" { return 0}
+		let result, bad = ReadDecision(folder + ".result.json")
+		if Team(folder, result, author) { return i}
+		if StringField(result, "reviewDecision") != "" { return 0}
+	}
+	return 0
+}
+
+fn SaveTeam(folder text, spec Spec, reviewer text, reason text, started i64, stamp i64) -> text {
+	let copied = SaveCopy(folder + ".spec", spec)
+	if copied != "" { return copied}
+	let approval = json.Value{ Kind: json.Kind.Object, Names: [] text { "kind", "digest", "reviewer", "reason", "jobStartedAt", "approvedAtMS"}, Values: [] json.Value{ runs.String("team"), runs.String(spec.Digest), runs.String(reviewer), runs.String(reason), runs.String(text.FormatI64(started)), runs.String(text.FormatI64(stamp))}}
+	let encoded, status = json.Emit(approval, runs.ResultLimits())
+	if status != json.Status.Ok || fs.Publish(folder + ".team.json", [] byte(encoded), true) != fs.Status.Ok{ return "could not record team approval"}
+	return ""
 }

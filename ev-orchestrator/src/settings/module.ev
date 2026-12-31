@@ -1,4 +1,5 @@
 module settings
+use review
 use std.authority
 use std.cli
 use std.fs
@@ -38,6 +39,8 @@ type Config struct {
 	API text
 	Security text
 	Service text
+	Delegate bool
+	MaintainerPaths json.Value
 	Kickoff text
 }
 
@@ -89,7 +92,7 @@ fn integer(value json.Value, name text, fallback i64, maximum i64) -> i64 {
 fn ParseConfig(source text) -> (Config, text) {
 	let value, status = json.Parse(source, json.DefaultLimits())
 	if status != json.Status.Ok{ return Config{}, "invalid orchestrator.json"}
-	var problem = keys(value, "", [] text { "schema", "board", "repository", "authors", "gh", "path", "codex"}, [] text { "api", "security", "keychainService", "claude", "harness", "agents", "memoryGB", "limits"})
+	var problem = keys(value, "", [] text { "schema", "board", "repository", "authors", "gh", "path"}, [] text { "codex", "api", "security", "keychainService", "claude", "harness", "agents", "memoryGB", "limits", "delegate", "maintainerPaths"})
 	if problem != "" { return Config{}, problem}
 	let schema, parsed = json.I64(field(value, "schema"))
 	if parsed != json.Status.Ok || schema != 1 { return Config{}, "schema must be 1"}
@@ -102,16 +105,37 @@ fn ParseConfig(source text) -> (Config, text) {
 	if numeric != json.Status.Ok || number < 1 || number > 2147483647 { return Config{}, "invalid board.number"}
 	let codex = field(value, "codex")
 	let names = [] text { "executable", "checkedVersion", "model", "effort"}
-	problem = keys(codex, "codex.", names, [] text {})
-	if problem != "" { return Config{}, problem}
-	problem = strings(codex, "codex.", names)
-	if problem != "" { return Config{}, problem}
+	if contains(value.Names, "codex") {
+		problem = keys(codex, "codex.", names, [] text {})
+		if problem != "" { return Config{}, problem}
+		problem = strings(codex, "codex.", names)
+		if problem != "" { return Config{}, problem}
+	} else if ! contains(value.Names, "claude") { return Config{}, "missing setting codex"}
 	problem = strings(value, "", [] text { "repository", "path", "gh"})
 	if problem != "" { return Config{}, problem}
 	var config = Config{ Authors: [] text {}, Owner: field(board, "owner").Scalar, Number: number,
 		Repository: field(value, "repository").Scalar, Gh: field(value, "gh").Scalar, Path: field(value, "path").Scalar,
 		Codex: field(codex, "executable").Scalar, Version: field(codex, "checkedVersion").Scalar,
 		Model: field(codex, "model").Scalar, Effort: field(codex, "effort").Scalar, API: "https://api.github.com/graphql"}
+	if contains(value.Names, "delegate") {
+		let d = field(value, "delegate")
+		if d.Kind != json.Kind.Boolean{ return Config{}, "delegate must be boolean"}
+		config.Delegate = d.Truth
+	}
+	config.MaintainerPaths = field(value, "maintainerPaths")
+	if contains(value.Names, "maintainerPaths") {
+		let repos = Repositories()
+		problem = keys(config.MaintainerPaths, "maintainerPaths.", repos, [] text {})
+		if problem != "" { return Config{}, problem}
+		for var i = 0; i < len(repos); i ++ {
+			let entries = field(config.MaintainerPaths, repos[i])
+			if entries.Kind != json.Kind.Array{ return Config{}, "expected maintainerPaths array for " + repos[i]}
+			for var j = 0; j < len(entries.Values); j ++ {
+				let entry = entries.Values[j]
+				if entry.Kind != json.Kind.String || (entry.Scalar != "**/ev.json" && ! review.Safe(entry.Scalar)) { return Config{}, "invalid maintainer path for " + repos[i]}
+			}
+		}
+	}
 	config.Harness = "Codex"
 	if contains(value.Names, "harness") {
 		problem = strings(value, "", [] text { "harness"})
@@ -153,7 +177,7 @@ fn ParseConfig(source text) -> (Config, text) {
 	if ! text.HasPrefix(config.Security, "/") || len(config.Service) == 0 || len(config.Service) > 128 { return Config{}, "invalid keychain settings"}
 	for var i = 0; i < len(config.Service); i ++ { let c = config.Service[i]; if ! text.IsASCIIUpper(c) && ! text.IsASCIILower(c) && ! text.IsASCIIDigit(c) && c != '-' && c != '_' && c != '.' { return Config{}, "invalid keychain service"}}
 	if ! text.HasPrefix(config.Gh, "/") { return Config{}, "gh must be absolute"}
-	if ! text.HasPrefix(config.Codex, "/") { return Config{}, "codex.executable must be absolute"}
+	if config.Codex != "" && ! text.HasPrefix(config.Codex, "/") { return Config{}, "codex.executable must be absolute"}
 	if contains(value.Names, "api") {
 		problem = strings(value, "", [] text { "api"})
 		if problem != "" { return Config{}, problem}
@@ -203,6 +227,10 @@ fn show(grant authority.Capability, root text, file text, stop fn() -> bool) -> 
 }
 
 fn Expand(template text, values map[text] text) -> (text, text) {
+	return expand(template, values, [] text { "NAME", "ISSUE", "TITLE", "BODY", "RELEASE", "HEAVY"})
+}
+
+fn expand(template text, values map[text] text, allowed[] text) -> (text, text) {
 	var result text = ""
 	var rest = template
 	for text.Contains(rest, "{{") {
@@ -212,7 +240,7 @@ fn Expand(template text, values map[text] text) -> (text, text) {
 		let end = text.Index(rest, "}}")
 		if end < 0 { return "", "unfinished kickoff placeholder"}
 		let name = rest[: end]
-		if ! contains([] text { "NAME", "ISSUE", "TITLE", "BODY", "RELEASE", "HEAVY"}, name) { return "", "unknown kickoff placeholder " + name}
+		if ! contains(allowed, name) { return "", "unknown kickoff placeholder " + name}
 		result += values[name]
 		rest = rest[end + 2:]
 	}
@@ -255,3 +283,16 @@ fn LoadUntil(grant authority.Capability, root text, stop fn() -> bool) -> (Confi
 }
 
 fn Repositories() -> [] text { return[] text { "evadney-proj", "evadney-lang", "evadney-examples"}}
+
+fn ReviewPrompt(grant authority.Capability, root text, values map[text] text) -> (text, text) {
+	let guide, missing = show(grant, root, ".agents/guides/review-kickoff.md", fn() -> bool { return false})
+	if missing != "" { return "", missing}
+	if text.Trim(guide) == "" { return "", "empty review kickoff"}
+	return expand(guide, values, [] text { "ISSUE", "SPEC", "PROGRESS", "POLICY"})
+}
+
+fn MissingHarness(config Config, harness text) -> text {
+	if harness == "Claude" && config.Claude.Executable == "" { return "missing claude settings"}
+	if harness == "Codex" && config.Codex == "" { return "missing codex settings"}
+	return ""
+}

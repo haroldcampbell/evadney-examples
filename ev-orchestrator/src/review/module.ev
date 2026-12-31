@@ -1,0 +1,113 @@
+module review
+use decide
+use std.json
+use std.text
+use std.path
+
+fn Other(author text) -> text {
+	if author == "Codex" { return "Claude"}
+	return "Codex"
+}
+
+fn Field(v json.Value, name text) -> text {
+	let f, ok = json.Field(v, name)
+	if ok == json.Status.Ok && f.Kind == json.Kind.String{ return f.Scalar}
+	return ""
+}
+
+fn Parse(message text) -> json.Value{
+	let v, parsed = json.Parse(message, json.DefaultLimits())
+	let verdict = Field(v, "verdict")
+	let class = Field(v, "class")
+	let findings, found = json.Field(v, "findings")
+	if parsed != json.Status.Ok || len(v.Names) != 4 || (verdict != "approve" && verdict != "changes" && verdict != "maintainer") || (class != "team" && class != "maintainer") || text.Trim(Field(v, "reason")) == "" || findings.Kind != json.Kind.Array{ return json.Value{}}
+	for var i = 0; i < len(findings.Values); i ++ {
+		let item = findings.Values[i]
+		let label = Field(item, "label")
+		if len(item.Names) != 2 || (label != "blocking" && label != "note") || text.Trim(Field(item, "text")) == "" { return json.Value{}}
+	}
+	return v
+}
+
+fn Description(v json.Value) -> text {
+	var body = Field(v, "reason")
+	let findings, found = json.Field(v, "findings")
+	for var i = 0; i < len(findings.Values); i ++ {
+		body += "\n" + Field(findings.Values[i], "label") + ": " + Field(findings.Values[i], "text")
+	}
+	return body
+}
+
+fn Safe(entry text) -> bool {
+	var name = entry
+	if text.HasSuffix(name, "/") { name = name[: len(name) - 1]}
+	let parts, split = text.Split(name, "/", 512)
+	if name == "" || split != text.EditStatus.Ok{ return false}
+	for var i = 0; i < len(parts); i ++ {
+		if parts[i] == "" || parts[i] == "." || parts[i] == ".." { return false}
+	}
+	for var i = 0; i < len(name); i ++ { if name[i] < 32 || name[i] == 127 || name[i] == 92 || name[i] == 96 || name[i] == '*' || name[i] == '?' { return false}}
+	return true
+}
+
+fn pathProblem(entry text, agent text, paths json.Value) -> text {
+	let slash = text.Index(entry, "/")
+	if slash < 1 || slash == len(entry) - 1 || ! Safe(entry) { return "Invalid Touches path: " + entry}
+	let repo, ok = text.LowerASCII(entry[: slash])
+	let name, folded = text.LowerASCII(entry[slash + 1:])
+	let rules, known = json.Field(paths, repo)
+	if known != json.Status.Ok || rules.Kind != json.Kind.Array{ return "No maintainer path policy for " + repo}
+	for var i = 0; i < len(rules.Values); i ++ {
+		let rule, valid = text.LowerASCII(rules.Values[i].Scalar)
+		if repo == "evadney-proj" && rule == ".agents/" && name == ".agents/tasks/" + agent + "-progress.md" { continue}
+		let folder = text.HasSuffix(rule, "/") && (name + "/" == rule || text.HasPrefix(name, rule))
+		let manifest = rule == "**/ev.json" && path.Base(name) == "ev.json"
+		if rule == name || folder || manifest { return "Maintainer path: " + entry}
+	}
+	return ""
+}
+
+fn Touches(source text, agent text, paths json.Value) -> text {
+	let lines, split = text.Split(source, "\n", 65536)
+	if split != text.EditStatus.Ok{ return "Unreadable Touches section"}
+	var active = false
+	var found = false
+	var count = 0
+	var fence = ""
+	for var i = 0; i < len(lines); i ++ {
+		let line = text.Trim(lines[i])
+		if fence != "" { if text.HasPrefix(line, fence) && text.Trim(line[len(fence):]) == "" { fence = ""}; continue}
+		if text.HasPrefix(line, "```") || text.HasPrefix(line, "~~~") {
+			if active { return "Invalid Touches list"}
+			var n = 3
+			for n < len(line) && line[n] == line[0]{ n ++}; fence = line[: n]; continue
+		}
+		if(text.HasPrefix(line, "## ") || text.HasPrefix(line, "# ")) && ! text.HasPrefix(lines[i], "    ") && ! text.HasPrefix(lines[i], "\t") {
+			active = line == "## Touches"
+			if active && found { return "Duplicate Touches section"}
+			found = found || active
+			continue
+		}
+		if ! active || line == "" { continue}
+		if ! text.HasPrefix(line, "- ") && ! text.HasPrefix(line, "* ") && ! text.HasPrefix(line, "+ ") { return "Invalid Touches list"}
+		var entry = text.Trim(line[2:])
+		if len(entry) >= 2 && entry[0] == 96 && entry[len(entry) - 1] == 96 { entry = entry[1: len(entry) - 1]}
+		let problem = pathProblem(entry, agent, paths)
+		if problem != "" { return problem}
+		count ++
+	}
+	if count == 0 { return "Missing or empty Touches section"}
+	return ""
+}
+
+fn Decision(verdict json.Value, delegate bool, round i64, changed bool, source text, agent text, paths json.Value) -> (text, decide.Action) {
+	let reason = Description(verdict)
+	var needs = decide.Action{ Kind: "Needs you", Reason: reason}
+	if changed { needs.Reason = "Spec changed during review. " + reason; return "maintainer", needs}
+	if ! delegate { return "maintainer", needs}
+	if Field(verdict, "verdict") == "changes" && round < 2 { return "changes", decide.Action{ Kind: "continue", Reason: reason}}
+	if Field(verdict, "verdict") != "approve" || Field(verdict, "class") != "team" { return "maintainer", needs}
+	let protected = Touches(source, agent, paths)
+	if protected != "" { needs.Reason = protected + "\n" + reason; return "maintainer", needs}
+	return "team", decide.Action{ Kind: "continue", Reason: reason}
+}

@@ -550,11 +550,12 @@ fn Run(root text, harness text) -> text {
 	if ! ok { return "use ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb check-sandbox"}
 	let config, problem = settings.Load(grant, root)
 	if problem != "" { return problem}
-	if harness == "Claude" && config.Claude.Executable == "" { return "missing claude settings"}
+	let missing = settings.MissingHarness(config, harness)
+	if missing != "" { return missing}
 	var failed = false
 	let names = [] text { "Codex", "Claude"}
 	for var i = 0; i < len(names); i ++ {
-		if(harness != "" && harness != names[i]) || (names[i] == "Claude" && config.Claude.Executable == "") { continue}
+		if(harness != "" && harness != names[i]) || settings.MissingHarness(config, names[i]) != "" { continue}
 		let name = names[i]
 		cli.Out(name + "\n")
 		let status = fs.WithTempDir(fn(given text) -> bool {

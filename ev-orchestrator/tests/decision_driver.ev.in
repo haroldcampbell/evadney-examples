@@ -1,5 +1,7 @@
 module main
 use decide
+use review
+use std.json
 use settings
 use std.cli
 use std.text
@@ -108,9 +110,22 @@ fn TestSettingsStrict() {
 	check(valid == "" && result == "issue {{UNKNOWN}}")
 }
 
+fn policy() {
+	let paths, parsed = json.Parse("{\"evadney-lang\":[\"spec/\",\"**/ev.json\"],\"evadney-proj\":[\".agents/\"],\"evadney-examples\":[]}", json.DefaultLimits())
+	let heading = "# Plan\n## Touches\n"
+	let safe = heading + "- `evadney-lang/specimen/a.ev`\n- evadney-proj/.agents/tasks/i12-progress.md\n## Status\n- done"
+	check(review.Touches(safe, "i12", paths) == "")
+	let protected = [] text { "- evadney-lang/spec/test", "- evadney-lang/Spec/x.md", "- evadney-lang/ev.json", "- evadney-lang/sub/ev.json", "- evadney-proj/.agents/tasks/i1-progress.md", "- other/docs", "- evadney-examples/../evadney-lang/spec/test", "", "- prose"}
+	for var i = 0; i < len(protected); i ++ { check(review.Touches(heading + protected[i], "i12", paths) != "")}
+	check(review.Touches(safe, "i12", json.Value{}) != "")
+	check(review.Touches("```md\n" + safe + "\n```", "i12", paths) != "")
+	let bad = [] text { "{}", "[]", "{\"verdict\":\"maybe\",\"class\":\"team\",\"reason\":\"OK\",\"findings\":[]}", "{\"verdict\":\"approve\",\"class\":\"team\",\"reason\":\"OK\",\"findings\":[{\"label\":\"note\"}]}"}
+	for var i = 0; i < len(bad); i ++ { check(review.Parse(bad[i]).Kind != json.Kind.Object)}
+}
+
 fn fail(message text) { cli.Err(message + "\n"); cli.Exit(1)}
 fn check(ok bool) { if ! ok { fail("settings or decision assertion failed")}}
 fn main() -> i32 {
-	if cli.Args()[0] == "settings" { TestSettingsStrict()} else { TestV2C2203()}
+	if cli.Args()[0] == "settings" { TestSettingsStrict()} else if cli.Args()[0] == "review" { policy()} else { TestV2C2203()}
 	return 0
 }

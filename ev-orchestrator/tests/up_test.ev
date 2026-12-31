@@ -7,6 +7,7 @@ use std.text
 fn direct(mode text) {
 	test.Assert(test.StageFixture("ev-orchestrator/ev.json", "unit/ev.json"))
 	test.Assert(test.StageFixture("ev-orchestrator/src/decide", "unit/src/decide"))
+	test.Assert(test.StageFixture("ev-orchestrator/src/review", "unit/src/review"))
 	test.Assert(test.StageFixture("ev-orchestrator/src/settings", "unit/src/settings"))
 	test.Assert(test.StageFixture("ev-orchestrator/tests/decision_driver.ev.in", "unit/src/main.ev"))
 	let formatted = test.RunEv([] text { "fmt", "--check", "unit/src/main.ev"})
@@ -94,3 +95,15 @@ fn TestV2C2416() { integration("2416")}
 fn TestV2C2417() { integration("2417")}
 fn TestV2C2414NoCommit() { integration("2414_no_commit")}
 fn TestV2C2414ByHand() { integration("2414_by_hand")}
+
+fn TestV3C3001() { integration("3001")}
+fn TestV3C3002() { integration("3002")}
+fn TestV3C3003() { direct("review"); integration("3003")}
+fn TestV3C3004() { integration("3004")}
+fn TestV3C3005() { integration("3005")}
+fn TestV3C3011() { integration("3011")}
+fn TestV3C3013() { integration("3013")}
+fn TestV3C3014() { integration("3014")}
+fn TestV3C3016() { integration("3016")}
+fn TestV3C3018() { integration("3018")}
+fn TestV3C3019() { integration("3019")}

@@ -59,7 +59,11 @@ fn itemText(item model.Item, number i64) -> text {
 	result += "      Milestone: " + Terminal(item.Milestone) + "\n"
 	result += "      Question: " + Terminal(item.Question) + "\n"
 	result += "      Updated: " + Terminal(item.Updated) + "\n"
+	if item.Wants != "" { result += "      Wants: " + item.Wants + "\n"}
 	if item.Reason != "" { result += "      Reason: " + Terminal(item.Reason) + "\n"}
+	if item.Reviewer != "" { result += "      Reviewer: " + Terminal(item.Reviewer) + "\n"}
+	if item.Verdict != "" { result += "      Verdict: " + Terminal(item.Verdict + " (" + item.ReviewClass + ")") + "\n"}
+	if item.ApprovedAtMS > 0 { result += "      Approved (Unix ms): " + text.FormatI64(item.ApprovedAtMS) + "\n"}
 	if item.RetryAtMS > 0 { result += "      Next try (Unix ms): " + text.FormatI64(item.RetryAtMS) + "\n"}
 	return result
 }
@@ -69,7 +73,7 @@ fn section(name text, items[] model.Item, numbered bool) -> text {
 	for var i = 0; i < len(items); i ++ {
 		var number i64 = 0
 		if numbered { number = i + 1}
-		result += itemText(items[i], number)
+		if name == "AGENTS RUN BY HAND" { result += "     " + Terminal(items[i].Agent) + "\n      Status: " + Terminal(items[i].Status) + "\n      Updated: " + Terminal(items[i].Updated) + "\n"} else { result += itemText(items[i], number)}
 	}
 	return result
 }
@@ -79,6 +83,8 @@ fn Text(report model.Report) -> text {
 	result += section("WORKING", report.Working, false) + "\n"
 	result += section("WAITING", report.Waiting, false) + "\n"
 	result += section("READY TO LAND", report.ReadyToLand, false) + "\n"
+	if len(report.Hand) > 0 { result += section("AGENTS RUN BY HAND", report.Hand, false) + "\n"}
+	if len(report.Decided) > 0 { result += section("DECIDED WITHOUT YOU", report.Decided, false) + "\n"}
 	result += section("LANDED", report.Landed, false) + "\n"
 	result += "Working includes progress files and runs awaiting a result.\n"
 	return result
@@ -94,6 +100,11 @@ fn itemJSON(item model.Item) -> json.Value{
 		Values: [] json.Value{ jsonString(item.Agent), jsonString(item.Status), jsonString(item.Milestone),
 			jsonString(item.Question), jsonString(item.Updated), jsonString(item.Reason)}}
 	if item.RetryAtMS > 0 { v.Names = append(v.Names, "retryAtMS"); v.Values = append(v.Values, json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(item.RetryAtMS)})}
+	if item.Reviewer != "" { v.Names = append(v.Names, "reviewer"); v.Values = append(v.Values, jsonString(item.Reviewer))}
+	if item.Verdict != "" { v.Names = append(v.Names, "verdict", "class"); v.Values = append(v.Values, jsonString(item.Verdict), jsonString(item.ReviewClass))}
+	if item.ApprovedAtMS > 0 { v.Names = append(v.Names, "approvedAtMS", "canStop"); v.Values = append(v.Values, json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(item.ApprovedAtMS)}, json.Value{ Kind: json.Kind.Boolean, Truth: item.CanStop})}
+	if item.Wants != "" { v.Names = append(v.Names, "wants"); v.Values = append(v.Values, jsonString(item.Wants))}
+	if item.SpecTarget != "" && item.SpecTarget != item.SpecFolder{ v.Names = append(v.Names, "specTarget"); v.Values = append(v.Values, jsonString(item.SpecTarget))}
 	if item.Run > 0 {
 		var files = [] json.Value{}
 		let names, ok = text.Split(item.Changed, "\n", 512); for var i = 0; i < len(names); i ++ { if names[i] != "" { files = append(files, jsonString(names[i]))}}
@@ -113,9 +124,9 @@ fn itemsJSON(items[] model.Item) -> json.Value{
 
 fn JSON(report model.Report) -> (text, bool) {
 	let root json.Value = json.Value{ Kind: json.Kind.Object,
-		Names: [] text { "schema", "needsYou", "working", "waiting", "readyToLand", "landed"},
+		Names: [] text { "schema", "needsYou", "working", "waiting", "readyToLand", "landed", "decidedWithoutYou", "agentsRunByHand"},
 		Values: [] json.Value{ json.Value{ Kind: json.Kind.Number, Scalar: "1"}, itemsJSON(report.NeedsYou),
-			itemsJSON(report.Working), itemsJSON(report.Waiting), itemsJSON(report.ReadyToLand), itemsJSON(report.Landed)}}
+			itemsJSON(report.Working), itemsJSON(report.Waiting), itemsJSON(report.ReadyToLand), itemsJSON(report.Landed), itemsJSON(report.Decided), itemsJSON(report.Hand)}}
 	let output, status = json.Emit(root, json.Limits{ InputBytes: 1048576, OutputBytes: 1048576, Depth: 16})
 	return safeJSON(output), status == json.Status.Ok
 }

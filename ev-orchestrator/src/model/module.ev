@@ -9,6 +9,7 @@ type State enum {
 
 type Item struct {
 	Agent text
+	Wants text
 	Status text
 	TaskFile text
 	Milestone text
@@ -17,8 +18,14 @@ type Item struct {
 	Reason text
 	OpenQuestion bool
 	Run i64
+	Reviewer text
+	Verdict text
+	ReviewClass text
+	ApprovedAtMS i64
+	CanStop bool
 	ApprovalRun i64
 	SpecFolder text
+	SpecTarget text
 	Code text
 	Changed text
 	Pending bool
@@ -27,6 +34,8 @@ type Item struct {
 
 type Report struct {
 	NeedsYou[] Item
+	Hand[] Item
+	Decided[] Item
 	Waiting[] Item
 	Working[] Item
 	ReadyToLand[] Item
@@ -34,5 +43,5 @@ type Report struct {
 }
 
 fn EmptyReport() -> Report{
-	return Report{ Waiting: [] Item{}, NeedsYou: [] Item{}, Working: [] Item{}, ReadyToLand: [] Item{}, Landed: [] Item{}}
+	return Report{ Hand: [] Item{}, Decided: [] Item{}, Waiting: [] Item{}, NeedsYou: [] Item{}, Working: [] Item{}, ReadyToLand: [] Item{}, Landed: [] Item{}}
 }

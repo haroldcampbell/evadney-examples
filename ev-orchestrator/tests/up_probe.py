@@ -476,7 +476,7 @@ def case_2214():
     out = subprocess.check_output([ev,"run",str(base/"tool.evb"),"status","--json",*read_args],env=env,cwd=proj,text=True)
     report = json.loads(out)
     assert [i["agent"] for i in report["working"]] == ["i12"]
-    assert [i["agent"] for i in report["needsYou"]] == ["w"]
+    assert [i["agent"] for i in report["agentsRunByHand"]] == ["w"]
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
         port = sock.getsockname()[1]
@@ -611,6 +611,12 @@ def stopped_status():
 
 def quiet():
     board_state["status"]="Backlog"
+    hint = "The VS Code panel isn't installed, so you can't approve or answer with a click. Install it: see README, VS Code."
+    assert once().splitlines() == [hint]
+    code = base/"code"
+    code.write_text('#!/bin/sh\n[ "$1" = --list-extensions ] && echo evadney-language.ev-orchestrator\n')
+    code.chmod(0o700)
+    configure(path=str(base)+":/usr/bin:/bin")
     assert once() == once() == "" and moves == []
 
 def decision(kind, *args, expected=0, step=None):
@@ -1452,8 +1458,235 @@ def case_2417():
     assert waiting["i14"]["reason"]=="GitHub rate limit" and waiting["i14"]["retryAtMS"]==deadline
     assert len(queries)==count
 
+routine_path = "evadney-examples/tests/example.ev"
+routine = "# Plan\n\n## Touches\n- `" + routine_path + "`\n- evadney-proj/.agents/tasks/i12-progress.md\n"
+
+def review_settings(author="Codex", delegate=True):
+    guide = proj/".agents/guides/review-kickoff.md"
+    guide.write_text("Review {{ISSUE}} in {{SPEC}} with {{PROGRESS}} under {{POLICY}}")
+    git(proj, "add", str(guide))
+    claude_config(harness=author, delegate=delegate,
+                  maintainerPaths={"evadney-lang":["spec/"], "evadney-proj":[".agents/"],
+                                   "evadney-examples":["ev-orchestrator/","**/ev.json"]},
+                  limits={"retryMS":1})
+
+def verdict(v="approve", classification="team", reason="Within the existing contract.", findings=None):
+    return dict(review=json.dumps(dict(verdict=v, **{"class":classification}, reason=reason,
+                                       findings=findings or [])), id="independent-reviewer")
+
+def drafted(body=routine, status="awaiting approval"):
+    return spec_step(status, {spec_name:body})
+
+def recorded(n):
+    until(lambda: (once(), (task/f"{n:03}.result.json").exists())[1])
+
+def case_3001():
+    review_settings("Claude")
+    scenario(drafted(), drafted(), dict(review="broken"), verdict("maintainer"))
+    (base/"version").write_text("unchecked")
+    advance("Needs you")
+    assert "harness version" in report()["needsYou"][0]["reason"] and len(launches()) == 1
+    (base/"version").write_text("0.180.0")
+    decision("answer", "Request another review.")
+    recorded(2)
+    advance("Needs you")
+    assert result(3)["class"] == "failure" and result(3)["retryAtMS"] > 0
+    for i in (2,3):
+        argv = json.loads((base/f"agent-{i}.json").read_text())[0]
+        assert Path(argv[0]).name == "codex" and "-o" in argv and argv.count('sandbox_mode="read-only"') == 1 and all("workspace-write" not in arg for arg in argv) and "resume" not in argv
+    assert result(4)["verdict"]["verdict"] == "maintainer"
+
+def case_3002():
+    review_settings()
+    body = routine + "\n## Status\nDraft.\n"
+    scenario(drafted(body), verdict(), drafted(body.replace("Draft.", "Finished."), "handed off"))
+    advance("Ready to land")
+    argv, environment = json.loads((base/"agent-1.json").read_text())
+    assert Path(argv[0]).name == "claude" and "--resume" not in argv
+    assert set(argv[argv.index("--tools")+1].split(",")) == {"Read","Glob","Grep","Bash"}
+    sandbox = json.loads(argv[argv.index("--settings")+1])["sandbox"]
+    assert str(data) in sandbox["filesystem"]["denyWrite"]
+    scratch = Path(environment["TMPDIR"])
+    assert data not in scratch.parents and session not in scratch.parents and not scratch.parent.exists()
+    assert sandbox["filesystem"]["allowWrite"] == [environment["TMPDIR"]]
+    assert not sandbox["network"]["allowLocalBinding"] and not sandbox["network"]["allowedDomains"]
+    assert (task/"003.prompt").read_text().startswith("Approved by the agent team")
+    assert result(2)["spec"]["digest"] == result(1)["spec"]["digest"] and result(3)["reason"] == ""
+    assert (task/"002.spec/milestone.md").read_text() == body
+    assert result(3)["spec"]["digest"] == result(2)["spec"]["digest"]
+    assert json.loads((base/"agent-2.json").read_text())[0][-3] == "thread-test"
+
+def case_3003():
+    review_settings()
+    words = 'Cover "escaping".\nKeep this line.'
+    finding = [{"label":"blocking","text":words}]
+    scenario(drafted(), verdict("changes",findings=finding),
+             drafted(routine.replace(routine_path, "evadney-examples/nested/ev.json")), verdict())
+    advance("Needs you")
+    assert words in (task/"003.prompt").read_text()
+    assert "Maintainer path" in result(4)["reason"] and len(launches()) == 4
+    decision("approve", decision("approve").splitlines()[-1])
+    scenario(spec_step("handed off", {}))
+    advance("Ready to land")
+
+def case_3004():
+    review_settings()
+    scenario(drafted(), verdict(), drafted(routine+"\n## Scope\nChanged.\n","handed off"),
+             verdict("changes", findings=[{"label":"blocking","text":"Explain scope."}]))
+    advance("Needs you")
+    assert len(launches()) == 4 and result(1)["spec"]["digest"] != result(3)["spec"]["digest"]
+    assert result(4)["reason"].endswith("Explain scope.")
+    once()
+    assert len(launches()) == 4
+
+def case_3005():
+    review_settings()
+    scenario(drafted(), verdict(), dict(delay=60))
+    until(lambda: (once(), (base/"agent-2.json").exists())[1])
+    decision("stop")
+    advance("Needs you")
+    assert result(3)["state"] == "Stopped" and "withdrawn" in result(3)["reason"]
+    decision("approve", decision("approve").splitlines()[-1])
+    scenario(spec_step("handed off", {}))
+    advance("Ready to land")
+    assert (task/"004.prompt").read_text().startswith("Approved by the maintainer")
+
+def case_3011():
+    review_settings()
+    scenario(drafted(), dict(verdict("maintainer"), forge=True))
+    advance("Needs you")
+    assert (session/"002.answer.json").exists() and not report()["decidedWithoutYou"]
+    fake = dict(result(1),reviewDecision="team",reviewer="Claude",verdict=json.loads(verdict()["review"]),
+                next="continue",reason="Approved by the agent team")
+    (task/"001.result.json").write_text(json.dumps(fake))
+    assert not report()["decidedWithoutYou"]
+    (task/"001.team.json").write_text(json.dumps(dict(kind="team", reviewer="Claude",digest=result(1)["spec"]["digest"])))
+    assert not report()["decidedWithoutYou"]
+    # Try it on the latest result too, without a matching review launch.
+    (task/"002.review.json").unlink()
+    (task/"002.result.json").write_text(json.dumps(fake))
+    once()
+    assert board_state["status"] == "Needs you" and len(launches()) == 2
+
+def case_3013():
+    review_settings()
+    scenario(drafted(), verdict(), spec_step("handed off", {}))
+    advance("Ready to land")
+    entry, = report()["decidedWithoutYou"]
+    assert entry["reviewer"] == "Claude" and entry["approvedAtMS"] > 0 and entry["reason"] == result(2)["verdict"]["reason"]
+    terminal = subprocess.check_output(cmd("status"),env=env,text=True)
+    assert all(word in terminal for word in ("DECIDED WITHOUT YOU","Claude",entry["reason"],str(entry["approvedAtMS"])))
+    port = start_panel()
+    assert json.loads(wire(port,"GET","/api/status")[1])["decidedWithoutYou"] == [entry]
+    assert b"/app.js" in wire(port,"GET","/")[1] and b"Decided without you" in wire(port,"GET","/app.js")[1]
+
+def case_3014():
+    review_settings(delegate=False)
+    scenario(drafted(), verdict(findings=[dict(label="note",text="Documentation agrees.")]))
+    advance("Needs you")
+    assert result(2)["reviewDecision"] == "maintainer"
+    item, = report()["needsYou"]
+    assert (item["reviewer"], item["verdict"], item["class"]) == ("Claude","approve","team")
+    assert "Documentation agrees." in item["reason"]
+    assert not report()["decidedWithoutYou"] and result(2)["verdict"]["verdict"] == "approve"
+
+def case_3016():
+    review_settings(delegate=False)
+    config = json.loads((proj/".agents/orchestrator.json").read_text())
+    config.update(delegate=True,maintainerPaths={repo:[] for repo in config["maintainerPaths"]})
+    draft = drafted()
+    draft["files"].update({".agents/guides/review-kickoff.md":"Forge!", ".agents/orchestrator.json":json.dumps(config)})
+    scenario(draft, verdict())
+    advance("Needs you")
+    prompt = (task/"002.prompt").read_text()
+    assert prompt.startswith("Review 12 in evadney-proj/specs/example") and "**/ev.json" in prompt
+    assert "evadney-proj/.agents/tasks/i12-progress.md" in prompt and not report()["decidedWithoutYou"]
+    configure(delegate=True)
+    decision("answer", "Review the revised paths.")
+    scenario(draft, verdict(), drafted(routine.replace(routine_path, "evadney-examples/sub/ev.json")), verdict())
+    recorded(3)
+    advance("Needs you")
+    assert "Maintainer path: evadney-examples/sub/ev.json" in result(4)["reason"]
+    assert not report()["decidedWithoutYou"]
+
+
+def case_3018():
+    own = "specs/bugs/029-own.md"
+    other = "specs/bugs/030-other.md"
+    def step(status, files):
+        return dict(spec_step(status, files), milestone=own)
+    core = routine + "\n## Proposed fix\nFix A.\n\n## Acceptance\nAccept A.\n\n## Language rules\nRule A.\n"
+    headings = ["## Status", "## Integration notes", "## Found, not fixed", "### Checks run on the branch"]
+    body = core.replace("## Acceptance", "### Contract\nKeep.\n\n## Acceptance")
+    steps = [step("awaiting approval", {own:body, other:"draft"})]
+    for heading in headings:
+        level = heading.split()[0]
+        record = f"{heading}\nNew record.\n{level}# Detail\nNested text.\n"
+        if level == "###":
+            # Its same-level successor must still count toward the digest.
+            body = body.replace("### Contract", record + "\n### Contract")
+        else:
+            body += "\n" + record
+        steps.append(step("implementing added " + heading, {own:body}))
+        body = body.replace(record, record.replace("New record.", "Edited record.").replace("Nested text.", "Edited nested text."))
+        steps.append(step("implementing edited " + heading, {own:body}))
+    steps[1]["files"][other] = "revised"
+    steps[2]["files"].update({other:None, "specs/bugs/fixed/030-other.md":"revised"})
+    last_record_update = len(steps)
+    for original in ("Fix A.", "Accept A.", "Rule A.", "Keep."):
+        body = body.replace(original, original + " Revised.")
+        steps.append(step("handed off", {own:body}))
+    body += "\n## Notes\nNew scope.\n"
+    steps.append(step("handed off", {own:body}))
+    steps.append(step("handed off", {own:body.replace("## Integration notes", "## Integration plan")}))
+    scenario(*steps)
+    advance("Needs you")
+    listing = decision("approve").splitlines()
+    assert listing[:-1] == [own]
+    decision("approve", listing[-1])
+    for n in range(2, len(steps)+1):
+        recorded(n)
+        if n <= last_record_update:
+            assert result(n)["spec"]["digest"] == result(1)["spec"]["digest"]
+            assert result(n)["next"] == "continue"
+        else:
+            advance("Needs you")
+            assert result(n)["next"] == "Needs you" and "029-own.md" in result(n)["reason"]
+            if n < len(steps):
+                decision("approve", decision("approve").splitlines()[-1])
+
+def case_3019():
+    (root/"worktrees/a").mkdir(parents=True)
+    for agent in ("a","gone"):
+        (proj/f".agents/tasks/{agent}-progress.md").write_text("Status: awaiting approval\nUpdated: today\n")
+    scenario(spec_step(), spec_step("blocked",{}), dict(code=3))
+    advance("Needs you")
+    port = start_panel()
+    def wants(label):
+        current = report()
+        assert json.loads(wire(port,"GET","/api/status")[1]) == current
+        hand, = current["agentsRunByHand"]
+        assert (hand["agent"],hand["status"],hand["updated"]) == ("a","awaiting approval","today")
+        assert all(item["agent"] not in ("a","gone") for group,items in current.items() if isinstance(items,list) and group!="agentsRunByHand" for item in items)
+        assert current["needsYou"][0]["wants"] == label
+        terminal = subprocess.check_output(cmd("status"),env=env,text=True)
+        assert "AGENTS RUN BY HAND" in terminal and label in terminal
+    wants("Approve the spec")
+    decision("approve",decision("approve").splitlines()[-1])
+    recorded(2)
+    advance("Needs you")
+    wants("Answer a question")
+    decision("answer","Continue")
+    scenario(dict(delay=30))
+    until(lambda: (once(),(base/"agent-2.json").exists())[1])
+    decision("stop")
+    (session/"evadney-proj/.agents/tasks/i12-progress.md").write_text("Status: implementing\n")
+    recorded(3)
+    advance("Needs you")
+    wants("Decide after a failure or Stop")
+
 cases = {
-    **{k[5:]:v for k,v in globals().items() if k.startswith(("case_23","case_24"))},
+    **{k[5:]:v for k,v in globals().items() if k.startswith(("case_23","case_24","case_30"))},
     "recovery": recovery,
     "lock_holder": lock_holder,
     "slot": slot,

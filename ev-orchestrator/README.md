@@ -53,6 +53,8 @@ ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb answer i12 "
 ev run --manifest ev-orchestrator/ev.json build/ev-orchestrator.evb stop i12
 ```
 
+For a milestone directly in `specs/bugs/`, the approval listing, review and digest cover only the named bug file. Its digest excludes the record sections `## Status`, `## Integration notes`, `## Found, not fixed`, and `### Checks run on the branch`, including their subheadings. Other milestone and product specs use their folder and retain the existing `## Status` rule.
+
 The same agent session continues with your words. You can also answer a task that is Ready to land, to send it back. If the spec changes after you approve it, the task needs you again. Stop ends the run at once and keeps the worktree. If `up` isn't running, a decision waits until you start it.
 
 The panel signs each decision with a secret that `serve` keeps in the macOS keychain, as the item `ev-orchestrator`. The page in a browser can't decide; it shows the command to type. Don't put a secret in an answer: other programs can read it while the agent runs.
@@ -71,10 +73,12 @@ Open http://127.0.0.1:8765/ for the screen. Use `--port N` for another port. Sta
 
 ## VS Code
 
+At startup, `up` checks `code --list-extensions` once on the configured path while polling continues. If the panel is missing, it prints an installation hint. Install the panel to approve or answer with a click.
+
 Install locally by packaging from ev-orchestrator/vscode:
 
 ```sh
-npx @vscode/vsce package --allow-missing-repository
+npx @vscode/vsce@3.2.1 package --allow-missing-repository
 code --install-extension ev-orchestrator-0.1.0.vsix
 ```
 
@@ -104,3 +108,15 @@ For two concurrent shards, run one command in each terminal. Each case owns its 
 ev test --fixtures . --shard 1/2 ev-orchestrator/tests
 ev test --fixtures . --shard 2/2 ev-orchestrator/tests
 ```
+
+## Spec review and delegated approval
+
+When the author reports “awaiting approval” with a committed spec, the next run starts a fresh session on the other harness. Configure both harnesses and commit `.agents/guides/review-kickoff.md` on the project’s `main`. Its placeholders are `{{ISSUE}}`, `{{SPEC}}`, `{{PROGRESS}}` and `{{POLICY}}`. Missing settings, a version mismatch or a missing guide sends the spec to Needs you. Reviews use the task’s run budget and the existing retry and backoff rules. Codex reviews read-only. Claude reviews with Read, Glob, Grep and Bash, with a private temporary directory outside the data folder and worktrees and local binding disabled.
+
+List the planned paths under `## Touches` in the milestone Markdown named by the progress file. Use one repository-prefixed path per bullet, optionally in backticks. In `main:.agents/orchestrator.json`, `maintainerPaths` maps each of the three repositories to an array. Matching ignores ASCII letter case. A trailing slash covers a directory, a filename matches that exact repository-relative path, and `**/ev.json` matches that filename at any depth. The project’s `.agents/` rule exempts the task’s own progress file. Missing policy, missing or malformed Touches, and unknown repositories require the maintainer.
+
+With `delegate` omitted or false, each reviewed spec goes to Needs you with the reason and findings. With `delegate: true`, a team-class approval for routine paths continues the author. A request for changes sends the findings to the author once. After two completed reviews, remaining issues need you. A changed spec digest invalidates a team approval. Stop withdraws an active team approval and returns the spec for maintainer approval.
+
+**Decided without you** in the panel, terminal status and JSON (`decidedWithoutYou`) lists team approvals with reviewer, reason and time. The numbered review result records the verdict. Its matching `.review.json` launch receipt, `.team.json` approval and `.spec/` snapshot live in the data folder. Handoff still uses the existing Ready to land checks.
+
+**Agents run by hand** lists progress only while the corresponding worktree exists. These entries show the status and Updated time and have no controls. In JSON they appear under `agentsRunByHand`. Needs you labels each item “Approve the spec”, “Answer a question”, or “Decide after a failure or Stop”. Ready to land says “Land it”. Terminal status uses the same labels, available as `wants` in JSON. An old approval covering the whole bugs folder requires fresh approval when its digest differs from the single-file spec.

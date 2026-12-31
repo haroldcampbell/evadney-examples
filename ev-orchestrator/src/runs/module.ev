@@ -68,6 +68,10 @@ fn Policy(config settings.Config) -> [] text {
 }
 
 fn Arguments(config settings.Config, directory text, thread text, prompt text) -> [] text {
+	return codexArguments(config, directory, thread, prompt, "")
+}
+
+fn codexArguments(config settings.Config, directory text, thread text, prompt text, last text) -> [] text {
 	var args = [] text { "exec"}
 	if thread != "" { args = append(args, "resume")}
 	args = append(args, "--json")
@@ -77,7 +81,13 @@ fn Arguments(config settings.Config, directory text, thread text, prompt text) -
 	args = append(args, "--strict-config")
 	args = append(args, "-m")
 	args = append(args, config.Model)
-	let options = Policy(config)
+	var options = Policy(config)
+	if last != "" { var count = 0
+		for var i = 0; i < len(options); i ++ {
+			if text.HasPrefix(options[i], "sandbox_mode=") { options[i] = "sandbox_mode=\"read-only\""; count ++}
+		}
+		if count != 1 { return[] text {}}
+		args = append(args, "-o", last)}
 	for var i = 0; i < len(options); i ++ { args = append(args, "-c"); args = append(args, options[i])}
 	if thread == "" { args = append(args, "-C"); args = append(args, directory)} else { args = append(args, thread)}
 	args = append(args, "--")
@@ -96,6 +106,10 @@ fn quoted(value text) -> text {
 }
 
 fn ClaudeArguments(config settings.Config, root text, data text, session text, thread text, prompt text) -> [] text {
+	return claudeArguments(config, root, data, session, thread, prompt, "")
+}
+
+fn claudeArguments(config settings.Config, root text, data text, session text, thread text, prompt text, scratch text) -> [] text {
 	var denied = quoted(data)
 	let repos = settings.Repositories()
 	let parents = [] text { root, session}
@@ -103,10 +117,18 @@ fn ClaudeArguments(config settings.Config, root text, data text, session text, t
 		for var i = 0; i < len(repos); i ++ { denied += "," + quoted(path.Join(parents[p], repos[i] + "/.git"))}
 	}
 	denied += "," + quoted(session + "/.claude") + ",\"/private/tmp/claude\",\"/private/tmp/claude-*/-*\",\"/private/tmp/claude-*/-*/**\",\"/private/tmp/claude-*/s\",\"/private/tmp/claude-*/s/**\""
-	let permissions = "{\"defaultMode\":\"dontAsk\",\"allow\":[" + quoted("Edit(/" + session + "/**)") + ",\"Bash\"],\"deny\":[" + quoted("Edit(/" + session + "/*/.git)") + "," + quoted("Edit(/" + session + "/.claude/**)") + "," + quoted("Edit(/" + data + "/**)") + "]}"
-	let sandbox = "{\"enabled\":true,\"failIfUnavailable\":true,\"autoAllowBashIfSandboxed\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"denyWrite\":[" + denied + "]},\"network\":{\"allowLocalBinding\":true,\"strictAllowlist\":true,\"allowedDomains\":[]}}"
+	var permissions = "{\"defaultMode\":\"dontAsk\",\"allow\":[" + quoted("Edit(/" + session + "/**)") + ",\"Bash\"],\"deny\":[" + quoted("Edit(/" + session + "/*/.git)") + "," + quoted("Edit(/" + session + "/.claude/**)") + "," + quoted("Edit(/" + data + "/**)") + "]}"
+	var sandbox = "{\"enabled\":true,\"failIfUnavailable\":true,\"autoAllowBashIfSandboxed\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"denyWrite\":[" + denied + "]},\"network\":{\"allowLocalBinding\":true,\"strictAllowlist\":true,\"allowedDomains\":[]}}"
+	var tools = "Bash,Read,Edit,Write,Glob,Grep"
+	if scratch != "" {
+		tools = "Read,Glob,Grep,Bash"
+		permissions = "{\"defaultMode\":\"dontAsk\",\"allow\":[\"Bash\"],\"deny\":[\"Edit\",\"Write\"]}"
+		// Bash otherwise inherits write access to cwd and Claude's shared temp paths.
+		denied += "," + quoted(root + "/worktrees") + "," + quoted(root + "/evadney-proj") + "," + quoted(root + "/evadney-lang") + "," + quoted(root + "/evadney-examples") + "," + quoted("/private/tmp/claude*")
+		sandbox = "{\"enabled\":true,\"failIfUnavailable\":true,\"autoAllowBashIfSandboxed\":true,\"allowUnsandboxedCommands\":false,\"filesystem\":{\"allowWrite\":[" + quoted(scratch) + "],\"denyWrite\":[" + denied + "]},\"network\":{\"allowLocalBinding\":false,\"strictAllowlist\":true,\"allowedDomains\":[]}}"
+	}
 	let policy = "{\"attribution\":false,\"disableAllHooks\":true,\"autoMemoryEnabled\":false,\"permissions\":" + permissions + ",\"sandbox\":" + sandbox + "}"
-	var args = [] text { "-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "", "--settings", policy, "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", "Bash,Read,Edit,Write,Glob,Grep", "--model", config.Claude.Model, "--effort", config.Claude.Effort}
+	var args = [] text { "-p", "--output-format", "stream-json", "--verbose", "--setting-sources", "", "--settings", policy, "--strict-mcp-config", "--disable-slash-commands", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none", "--tools", tools, "--model", config.Claude.Model, "--effort", config.Claude.Effort}
 	if thread != "" { args = append(args, "--resume"); args = append(args, thread)}
 	args = append(args, "--")
 	return append(args, prompt)
@@ -124,7 +146,7 @@ fn ClaudeEnv(config settings.Config, directory text, file text) -> ([] text, tex
 	return append(env, "CLAUDE_ENV_FILE=" + file, "CLAUDE_CODE_TMPDIR=" + scratch, "DISABLE_AUTOUPDATER=1", "BASH_DEFAULT_TIMEOUT_MS=1800000", "BASH_MAX_TIMEOUT_MS=1800000"), ""
 }
 
-fn Launch(grant authority.Capability, config settings.Config, harness text, root text, data text, directory text, folder text, thread text, prompt text) -> text {
+fn Launch(grant authority.Capability, config settings.Config, harness text, root text, data text, directory text, folder text, thread text, prompt text, reviewing bool) -> text {
 	if len(prompt) > 49152 { return "prompt exceeds 48 KiB"}
 	let problem = PrivateDir(path.Dir(folder))
 	if problem != "" { return problem}
@@ -139,11 +161,29 @@ fn Launch(grant authority.Capability, config settings.Config, harness text, root
 	var exe = config.Codex
 	if harness == "Claude" {
 		exe = config.Claude.Executable
-		args = ClaudeArguments(config, root, data, directory, thread, prompt)
+		var scratch = ""
+		var envRoot = directory
+		if reviewing {
+			let uuid = process.Run(grant, process.Request{ Executable: "/usr/bin/uuidgen", Directory: "/", TimeoutMS: 1000, Stdout: process.StreamMode.Capture, StdoutBytes: 64, Stderr: process.StreamMode.Discard})
+			if uuid.Outcome != process.Outcome.Exited || uuid.ExitCode != 0 { return "could not name review scratch"}
+			let token = text.Trim(text(uuid.Stdout))
+			if ! scratchToken(token) { return "invalid review scratch name"}
+			envRoot = "/private/tmp/ev-review-" + token
+			if envRoot == data || text.HasPrefix(envRoot, data + "/") { return "review scratch would be inside the data folder"}
+			scratch = path.Join(envRoot, "scratch")
+			if fs.Publish(folder + ".scratch-id", [] byte(token), true) != fs.Status.Ok{ return "could not save review scratch name"}
+		}
+		args = claudeArguments(config, root, data, directory, thread, prompt, scratch)
 		var wrong = ""
-		env, wrong = ClaudeEnv(config, directory, folder + ".env")
+		env, wrong = ClaudeEnv(config, envRoot, folder + ".env")
 		if wrong != "" { return wrong}
-	}
+		if reviewing {
+			// Create scratch only after launch succeeds and clean it on shell exit.
+			var wrapped = [] text { "-c", "umask 077; dir=${TMPDIR%/scratch}; /bin/mkdir \"$dir\" || exit 1; trap '/bin/rm -rf \"$dir\"' EXIT; /bin/mkdir \"$TMPDIR\" && \"$@\"", "review", exe}
+			for var i = 0; i < len(args); i ++ { wrapped = append(wrapped, args[i])}
+			args = wrapped; exe = "/bin/sh"
+		}
+	} else if reviewing { args = codexArguments(config, directory, thread, prompt, folder + ".last"); if len(args) == 0 { return "expected exactly one sandbox_mode setting"}}
 	let started = process.Launch(grant, process.Job{ Folder: folder, Executable: exe, Directory: directory, Args: args, Environment: env, LimitMS: config.RunMS, OutputBytes: config.OutputBytes})
 	if started != process.JobStart.Started{ return "could not launch " + harness}
 
@@ -152,6 +192,7 @@ fn Launch(grant authority.Capability, config settings.Config, harness text, root
 }
 
 type Outcome struct {
+	Message text
 	Category text
 	Thread text
 	Class text
@@ -198,6 +239,7 @@ fn consume(line text, harness text, o mut Outcome) {
 	}
 	if kind == "assistant" { o.Category = field(event, "error").Scalar}
 	if kind == "result" {
+		o.Message = field(event, "result").Scalar
 		o.Detail = o.Category
 		o.Class = "failure"
 		if o.Category == "model_not_found" || o.Category == "authentication_failed" || o.Category == "oauth_org_not_allowed" || o.Category == "account_on_hold" || o.Category == "billing_error" { o.Class = "refused"}
@@ -341,14 +383,34 @@ fn ResultLimits() -> json.Limits{
 
 fn String(value text) -> json.Value{ return json.Value{ Kind: json.Kind.String, Scalar: value}}
 
-fn PublishResult(folder text, report process.JobReport, thread text, class text, retry i64, failure text, refused text, digest text, next text, reason text, commits json.Value, spec json.Value) -> text {
-	let result = json.Value{ Kind: json.Kind.Object,
+fn PublishResult(folder text, report process.JobReport, thread text, class text, retry i64, failure text, refused text, digest text, next text, reason text, commits json.Value, spec json.Value, extra json.Value) -> text {
+	var result = json.Value{ Kind: json.Kind.Object,
 		Names: [] text { "class", "retryAtMS", "state", "exitCode", "thread", "failure", "refused", "digest", "next", "reason", "commits", "spec"},
 		Values: [] json.Value{ String(class), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(retry)}, String(StateName(report.State)), json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI32(report.ExitCode)},
 			String(thread), String(failure), String(refused), String(digest), String(next), String(reason), commits, spec}}
+	for var i = 0; i < len(extra.Names); i ++ { result.Names = append(result.Names, extra.Names[i]); result.Values = append(result.Values, extra.Values[i])}
 	let encoded, status = json.Emit(result, ResultLimits())
 	if status != json.Status.Ok{ return "could not encode run result within 1 MiB"}
 	if fs.Publish(folder + ".result.json", [] byte(encoded), false) != fs.Status.Ok{ return "could not publish run result"}
 	Boundary("result")
+	return ""
+}
+
+fn scratchToken(token text) -> bool {
+	if len(token) != 36 { return false}
+	for var i = 0; i < len(token); i ++ {
+		let c = token[i]
+		if ! text.IsASCIIDigit(c) && !(c >= 'A' && c <= 'F') && !(c >= 'a' && c <= 'f') && c != '-' { return false}
+	}
+	return true
+}
+
+// Recover scratch when killing the process group skipped the shell's EXIT trap.
+fn CleanReviewScratch(grant authority.Capability, folder text) -> text {
+	let token, read = fs.ReadText(folder + ".scratch-id", 64)
+	if read == fs.ReadStatus.Missing{ return ""}
+	if read != fs.ReadStatus.Ok || ! scratchToken(token) { return "invalid review scratch receipt"}
+	let removed = process.Run(grant, process.Request{ Executable: "/bin/rm", Directory: "/", Args: [] text { "-rf", "/private/tmp/ev-review-" + token}, TimeoutMS: 30000, Stdout: process.StreamMode.Discard, Stderr: process.StreamMode.Discard})
+	if removed.Outcome != process.Outcome.Exited || removed.ExitCode != 0 { return "could not remove review scratch"}
 	return ""
 }

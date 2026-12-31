@@ -163,8 +163,14 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 		let worktreePath text = path.Join(root,
 		"worktrees/" + agent + "/evadney-proj/.agents/tasks/" + entry)
 		var item model.Item = load(agent, mainPath, worktreePath)
+		let task = path.Join(data, "tasks/" + agent)
+		let taskDir, owned = fs.Metadata(task)
+		if data == "" || ! decisions.ValidAgent(agent) || owned != fs.Status.Ok || taskDir.Kind != fs.Kind.Directory{
+			let work, exists = fs.Metadata(path.Join(root, "worktrees/" + agent))
+			if exists == fs.Status.Ok && work.Kind == fs.Kind.Directory && item.Status != "" { report.Hand = append(report.Hand, item)}
+			continue
+		}
 		if data != "" {
-			let task = path.Join(data, "tasks/" + agent)
 			var n i64 = 0
 			for {
 				let info, found = fs.Metadata(runs.Folder(task, n + 1))
@@ -172,6 +178,26 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 				n ++
 			}
 			let boardStatus, known = fs.ReadText(path.Join(task, "board.status"), 256)
+			let author, pinned = fs.ReadText(path.Join(task, "harness"), 256)
+			let active = decisions.ActiveTeamRun(task, n)
+			for var j = 1; j <= n; j ++ {
+				let folder = runs.Folder(task, j)
+				let record, bad = decisions.ReadDecision(folder + ".result.json")
+				if decisions.Team(folder, record, author) {
+					var entry = item
+					let spec, foundSpec = json.Field(record, "spec")
+					let verdict, foundVerdict = json.Field(record, "verdict")
+					let stamp, foundTime = json.Field(record, "approvedAtMS")
+					let ms, parsed = json.I64(stamp)
+					entry.ApprovedAtMS = ms; entry.Reviewer = decisions.StringField(record, "reviewer")
+					entry.SpecFolder = decisions.StringField(spec, "folder")
+					entry.SpecTarget = decisions.StringField(spec, "target")
+					entry.Reason = decisions.StringField(verdict, "reason")
+					entry.Run = n; entry.ApprovalRun = j
+					entry.CanStop = active == j && boardStatus != "Landed"
+					report.Decided = append(report.Decided, entry)
+				}
+			}
 			if boardStatus == "Landed" { item.Reason = ""; report.Landed = append(report.Landed, item); continue}
 			let waiting, invalid = decisions.ReadDecision(path.Join(task, "waiting.json"))
 			let run, hasRun = json.Field(waiting, "run"); let number, numeric = json.I64(run)
@@ -199,8 +225,15 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 				if parsed != json.Status.Ok || known != json.Status.Ok || failure.Kind != json.Kind.String{
 					item.Reason = "unreadable run result"
 				} else {
+					let verdict, reviewed = json.Field(result, "verdict")
+					if reviewed == json.Status.Ok{
+						item.Verdict = decisions.StringField(verdict, "verdict")
+						item.ReviewClass = decisions.StringField(verdict, "class")
+						item.Reviewer = decisions.StringField(result, "reviewer")
+					}
 					let spec, knownSpec = json.Field(result, "spec")
 					item.SpecFolder = decisions.StringField(spec, "folder")
+					item.SpecTarget = decisions.StringField(spec, "target")
 					let digest = decisions.StringField(spec, "digest")
 					if len(digest) >= 8 && decisions.StringField(spec, "problem") == "" { item.Code = digest[: 8]}
 					for var j = n; j > 0; j -- {
@@ -213,6 +246,17 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 							break
 						}
 					}
+					let folder = runs.Folder(task, n)
+					if decisions.StringField(result, "reviewDecision") == "team" && ! decisions.Team(folder, result, author) {
+						item.Reason = "Team approval has no matching review run"
+						report.NeedsYou = append(report.NeedsYou, item); continue
+					}
+					let stopped, marked = fs.Metadata(folder + ".stop.json")
+					if marked == fs.Status.Ok && n > 0 && (decisions.ActiveTeamRun(task, n - 1) > 0 || decisions.Team(folder, result, author)) {
+						item.Status = "Spec awaiting approval"; item.Reason = "Team approval withdrawn. Spec awaiting maintainer approval."; report.NeedsYou = append(report.NeedsYou, item); continue
+					}
+					let problem, failedStart = fs.ReadText(folder + ".review.problem", 65536)
+					if failedStart == fs.ReadStatus.Ok{ item.Status = "Spec awaiting approval"; item.Reason = problem; report.NeedsYou = append(report.NeedsYou, item); continue}
 					let state, exists = json.Field(result, "state")
 					if exists == json.Status.Ok && state.Scalar == "Stopped" && decisions.StringField(result, "class") != "failure" && decisions.StringField(result, "reason") != "You stopped it" { if item.OpenQuestion{ report.NeedsYou = append(report.NeedsYou, item)}; continue}
 					item.Reason = failure.Scalar
@@ -227,8 +271,8 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 						let date, exists = json.Field(result, "retryAtMS")
 						let until, ok = json.I64(date)
 						if next.Scalar == "wait" && until > 0 && ! item.Pending{ item.RetryAtMS = until; item.Reason = "Retry: " + failure.Scalar; report.Waiting = append(report.Waiting, item); continue}
-						if next.Scalar == "Needs you" { item.Reason = reason.Scalar; report.NeedsYou = append(report.NeedsYou, item); continue}
-						if next.Scalar == "wait" || next.Scalar == "continue" { item.Reason = reason.Scalar; report.Working = append(report.Working, item); continue}
+						if next.Scalar == "Needs you" { if decisions.StringField(result, "reviewDecision") != "" || text.HasPrefix(reason.Scalar, "Spec scope changed:") { item.Status = "Spec awaiting approval"}; item.Reason = reason.Scalar; report.NeedsYou = append(report.NeedsYou, item); continue}
+						if next.Scalar == "wait" || next.Scalar == "continue" || next.Scalar == "review" { item.Reason = reason.Scalar; report.Working = append(report.Working, item); continue}
 					}
 				}
 				if item.Reason != "" { report.NeedsYou = append(report.NeedsYou, item); continue}
@@ -236,6 +280,14 @@ fn inspectData(root text, data text) -> (model.Report, text) {
 		}
 		add(mut report, item, taskLanded(item, landed))
 	}
+	for var i = 0; i < len(report.NeedsYou); i ++ {
+		let item = report.NeedsYou[i]
+		let status, ok = text.LowerASCII(item.Status)
+		var wants = "Decide after a failure or Stop"
+		if item.Code != "" && (text.Contains(status, "awaiting approval") || item.Changed != "") { wants = "Approve the spec"} else if text.HasPrefix(status, "blocked") || item.OpenQuestion{ wants = "Answer a question"}
+		report.NeedsYou[i].Wants = wants
+	}
+	for var i = 0; i < len(report.ReadyToLand); i ++ { report.ReadyToLand[i].Wants = "Land it"}
 	return report, ""
 }
 

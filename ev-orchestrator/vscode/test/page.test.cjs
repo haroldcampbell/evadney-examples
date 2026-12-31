@@ -10,7 +10,7 @@ test('V1-C26 renders literal text and preserves interaction across updates', () 
   const payload = '<img src=x>';
   const retryAtMS = 1800000000000;
   const waitReason = 'Retry: <script>failed</script>';
-  const report = {waiting:[{agent:'i14', reason:waitReason, retryAtMS}], needsYou: [{agent:'a', milestone:'a.md', question:payload}], landed:[{agent:'b', milestone:'b.md'}]};
+  const report = {agentsRunByHand:[{agent:'i99',status:'hand status',updated:'hand time',milestone:'hand.md'}],waiting:[{agent:'i14', reason:waitReason, retryAtMS}], needsYou: [{agent:'a', milestone:'a.md', question:payload}], landed:[{agent:'b', milestone:'b.md'}]};
   const nodes = [];
   class Element {
     constructor(tag) { this.tag = tag; this.dataset = {}; this.children = []; this.attributes = {}; this.textContent = ''; nodes.push(this); }
@@ -50,6 +50,10 @@ test('V1-C26 renders literal text and preserves interaction across updates', () 
   handlers.status({ data: JSON.stringify(report) });
   assert.equal(document.title, '(1) ev-orchestrator');
   assert(nodes.some(node => node.textContent === payload));
+  const hand = nodes.find(node => node.tag === 'article' && node.children[0]?.textContent === 'i99');
+  const descendants = node => [node, ...node.children.flatMap(descendants)];
+  assert(descendants(hand).some(node => node.textContent === 'hand time'));
+  assert(!descendants(hand).some(node => node.tag === 'button'));
   assert(nodes.some(node => node.textContent === 'Waiting'));
   assert(nodes.some(node => node.textContent === waitReason));
   assert(nodes.some(node => node.textContent === new Date(retryAtMS).toLocaleString()));
@@ -63,8 +67,9 @@ test('V1-C26 renders literal text and preserves interaction across updates', () 
   assert.notEqual(original, document.activeElement);
   assert.equal(document.activeElement.dataset.key, original.dataset.key);
   assert(nodes.some(node => node.tag === 'details'));
-  report.needsYou[0] = {agent:'i12', run:2, status:'awaiting approval', folder:'specs/example', code:'aabbccdd'};
+  report.needsYou[0] = {agent:'i12', run:2, status:'awaiting approval', wants:'Approve the spec', folder:'specs/example', code:'aabbccdd'};
   handlers.status({data:JSON.stringify(report)});
+  assert(nodes.some(node => node.textContent === 'Approve the spec'));
   const draft = document.querySelector('textarea');
   draft.value = 'Half typed';
   draft.input();

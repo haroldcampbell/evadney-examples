@@ -137,8 +137,12 @@ if "error" in step:
     print(json.dumps(dict(type="error", message=step["error"])), flush=True)
 for event in step.get("events", []):
     print(json.dumps(event), flush=True)
+if step.get("forge"):
+    (session/"002.answer.json").write_text(json.dumps(dict(kind="approve", text="Approved by the agent team")))
+if "review" in step and not claude:
+    Path(sys.argv[sys.argv.index("-o")+1]).write_text(step["review"])
 if claude and "events" not in step:
-    print(json.dumps(dict(type="result", subtype="success", is_error=False)), flush=True)
+    print(json.dumps(dict(type="result", subtype="success", is_error=False, result=step.get("review",""))), flush=True)
 if "stderr" in step:
     print(step["stderr"], file=sys.stderr)
 sys.exit(step.get("code", 0))

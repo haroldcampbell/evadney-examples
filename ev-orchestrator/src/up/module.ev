@@ -7,6 +7,7 @@ use decide
 use progress
 use render
 use runs
+use review
 use settings
 use std.authority
 use std.cli
@@ -20,6 +21,9 @@ use std.trace
 
 type Task struct {
 	Name text
+	Rounds i64
+	Team bool
+	TeamChanged bool
 	Harness text
 	Session text
 	Folder text
@@ -72,12 +76,20 @@ fn readResult(folder text) -> (json.Value, text) {
 // free says whether a run was lost to something the agent didn't do.
 fn free(result json.Value) -> bool {
 	let class = key(result, "class")
-	return class == "transient" || class == "lost"
+	return key(result, "reviewer") == "" && (class == "transient" || class == "lost")
 }
 
 fn history(t mut Task, spec json.Value) -> text {
+	var stopped = false
+	var superseded = false
+	var pastApproval = false
 	for var i = t.Number; i > 0; i -- {
 		let folder = runs.Folder(t.Folder, i)
+		let result, unreadable = readResult(folder)
+		if unreadable != "" { return unreadable}
+		let verdict, parsed = json.Field(result, "verdict")
+		if key(result, "reviewer") != "" && verdict.Kind == json.Kind.Object{ t.Rounds ++}
+		if pastApproval { continue}
 		let answer, bad = decisions.ReadDecision(folder + ".answer.json")
 		let stop, invalid = decisions.ReadDecision(folder + ".stop.json")
 		if bad != "" || invalid != "" { return bad + invalid}
@@ -86,18 +98,33 @@ fn history(t mut Task, spec json.Value) -> text {
 			if decisions.StringField(answer, "kind") == "approve" { t.Facts.Approval = decisions.Prompt(answer)} else { t.Facts.Answer = decisions.Prompt(answer)}
 		}
 		if ! t.Facts.Decided && (answer.Kind == json.Kind.Object || stop.Kind == json.Kind.Object) { t.Facts.Decided = true; t.Facts.SinceDecision = t.Number - i - t.Facts.Free}
-		let result, unreadable = readResult(folder)
-		if unreadable != "" { return unreadable}
+		if key(answer, "kind") == "approve" && ! decisions.ValidApproval(folder, answer, result) {
+			t.Facts.Approval = ""; t.Facts.Failure = "Approval has no matching run and spec snapshot"; return ""
+		}
 		if free(result) { t.Facts.Free ++}
+		stopped = stopped || stop.Kind == json.Kind.Object
+		let decision = key(result, "reviewDecision")
+
+		if decision == "team" && ! superseded && key(answer, "kind") != "approve" {
+			if ! decisions.Team(folder, result, t.Harness) { t.Facts.Failure = "Team approval has no matching review run"; superseded = true; continue}
+			if stopped { t.Facts.Revoked = true} else {
+				let old, ok = json.Field(result, "spec")
+				t.TeamChanged = spec.Kind == json.Kind.Object && (!decisions.SameScope(old, spec) || key(spec, "problem") != "")
+				if decisions.FolderWideBugApproval(old, spec) { t.Facts.Changed = "Spec scope changed: " + key(spec, "target")}
+				t.Team = !t.TeamChanged
+				t.Facts.Approved = t.Team
+			}
+		}
+		if decision != "" { superseded = true}
 		if decisions.StringField(answer, "kind") == "approve" {
 			t.Facts.Approved = true
 			let old, ok = json.Field(answer, "spec")
-			if spec.Kind == json.Kind.Object && (key(spec, "digest") != key(old, "digest") || key(spec, "folder") != key(old, "folder")) {
+			if spec.Kind == json.Kind.Object && ! decisions.SameScope(old, spec) {
 				let changed = decisions.Changed(old, spec)
 				let list, joined = text.Join(changed, ", ", 65536)
 				t.Facts.Changed = "Spec changed: " + list
 			}
-			break
+			pastApproval = true
 		}
 	}
 	return ""
@@ -160,7 +187,23 @@ fn inspect(c board.Client, root text, data text, card board.Card) -> (Task, text
 	t.Facts.RetryAt = deadline
 	t.Facts.Now = time.NowMS()
 
-	t.Facts.Failure = key(result, "failure")
+	if t.Facts.Failure == "" { t.Facts.Failure = key(result, "failure")}
+	let decision = key(result, "reviewDecision")
+	if decision != "" { t.Facts.Review = decide.Action{ Kind: key(result, "next"), Reason: key(result, "reason")}}
+	if key(result, "reviewer") != "" && deadline > 0 { t.Facts.Review = decide.Action{ Kind: "review"}}
+	if t.Team && card.Status != "Landed" {
+		let current = decisions.Snapshot(c.Exec, root, t.Name)
+		if current.Problem != "" || ! decisions.SameScope(spec, decisions.Summary(current)) {
+			t.Facts.Approved = false
+			t.Facts.Review = decide.Action{ Kind: "review", Reason: "Team-approved spec changed"}
+			if decisions.FolderWideBugApproval(spec, decisions.Summary(current)) { t.Facts.Review = decide.Action{ Kind: "Needs you", Reason: "Spec scope changed: " + current.Target}}
+			if t.Rounds >= 2 { t.Facts.Review = decide.Action{ Kind: "Needs you", Reason: "Spec changed after two reviews"}}
+			if current.Problem != "" { t.Facts.Review = decide.Action{ Kind: "Needs you", Reason: current.Problem}}
+			if t.Facts.Review.Kind == "Needs you" && fs.Publish(folder + ".review.problem", [] byte(t.Facts.Review.Reason), true) != fs.Status.Ok{ return Task{}, "could not save changed spec reason"}
+		}
+	}
+	let failed, read = fs.ReadText(folder + ".review.problem", 65536)
+	if read == fs.ReadStatus.Ok{ t.Facts.Review = decide.Action{ Kind: "Needs you", Reason: failed}; t.Facts.RetryAt = 0}
 	t.Facts.Refused = key(result, "refused")
 	let progressProblem = progressFacts(t, key(result, "digest"), mut t.Facts)
 	if progressProblem != "" { return Task{}, progressProblem}
@@ -174,7 +217,7 @@ fn progressFacts(t Task, digest text, facts mut decide.Facts) -> text {
 	for var i = t.Number - 1; i > 0 && same < 3 && facts.Unchanged; i -- {
 		let earlier, unreadable = readResult(runs.Folder(t.Folder, i))
 		if unreadable != "" { return unreadable}
-		if free(earlier) { continue}
+		if free(earlier) || key(earlier, "reviewer") != "" { continue}
 		facts.Unchanged = key(earlier, "digest") == digest
 		same ++
 	}
@@ -206,6 +249,7 @@ fn dirty(c board.Client, root text, name text) -> (bool, text) {
 fn newestThread(folder text, number i64) -> text {
 	for var i = number; i > 0; i -- {
 		let result, bad = readResult(runs.Folder(folder, i))
+		if key(result, "reviewer") != "" { continue}
 		if key(result, "class") == "lost" { return ""}
 		let thread = key(result, "thread")
 		if thread != "" { return thread}
@@ -256,15 +300,36 @@ fn retryDeadline(config settings.Config, t Task, class text, thread text, resetM
 fn recordLocked(c board.Client, root text, t Task) -> text {
 	let folder = runs.Folder(t.Folder, t.Number)
 	let thread = newestThread(t.Folder, t.Number - 1)
-	let outcome = runs.Finish(c.Exec, folder, t.Harness, t.Report)
+	let launch, invalidLaunch = decisions.ReadDecision(folder + ".review.json")
+	if invalidLaunch != "" { return invalidLaunch}
+	let reviewer = key(launch, "reviewer")
+	var harness = t.Harness
+	if reviewer != "" { harness = review.Other(t.Harness); if harness != reviewer { return "reviewer does not match task"}}
+	if reviewer == "Claude" { let problem = runs.CleanReviewScratch(c.Exec, folder); if problem != "" { return problem}}
+	let outcome = runs.Finish(c.Exec, folder, harness, t.Report)
+	var verdict = json.Value{}
+	var extra = json.Value{ Kind: json.Kind.Object, Names: [] text {}, Values: [] json.Value{}}
 	let runThread = outcome.Thread
 	var failure = outcome.Detail
 	var class = outcome.Class
-	if failure == "" && thread != "" && thread != runThread { failure = "run returned a different thread id"; class = "refused"}
+	if reviewer != "" {
+		extra.Names = append(extra.Names, "reviewer")
+		extra.Values = append(extra.Values, runs.String(reviewer))
+		if failure == "" {
+			var message = outcome.Message
+			if reviewer == "Codex" { let last, read = fs.ReadText(folder + ".last", 65536); message = last}
+			verdict = review.Parse(message)
+			if verdict.Kind != json.Kind.Object{ failure = "Invalid spec review verdict"; class = "failure"} else {
+				extra.Names = append(extra.Names, "verdict")
+				extra.Values = append(extra.Values, verdict)
+			}
+		}
+	}
+	if reviewer == "" && failure == "" && thread != "" && thread != runThread { failure = "run returned a different thread id"; class = "refused"}
 	var refused = ""
 	var ids = json.Value{ Kind: json.Kind.Object, Names: [] text {}, Values: [] json.Value{}}
 	let names = settings.Repositories()
-	for var i = 0; i < len(names); i ++ {
+	for var i = 0; reviewer == "" && i < len(names); i ++ {
 		let repo, problem = commits.Locate(root, t.Name, names[i], c.Config.Path)
 		if problem != "" { if failure == "" { failure = problem; class = "refused"}; continue}
 		let id, bad = commits.Record(c.Exec, repo, folder + "/commit-" + names[i])
@@ -289,9 +354,11 @@ fn recordLocked(c board.Client, root text, t Task) -> text {
 		facts.Dirty = changed
 		facts.Failure = wrong
 	}
-	let spec = decisions.Summary(decisions.Snapshot(c.Exec, root, t.Name))
+	let snapshot = decisions.Snapshot(c.Exec, root, t.Name)
+	let spec = decisions.Summary(snapshot)
 	var recorded = t
 	recorded.Facts = facts
+	recorded.Rounds = 0
 	let bad = history(mut recorded, spec)
 	if bad != "" { return bad}
 	facts = recorded.Facts
@@ -304,15 +371,45 @@ fn recordLocked(c board.Client, root text, t Task) -> text {
 	facts.Now = time.NowMS()
 	facts.RetryAt = retry
 	facts.Replay = t.Facts.Replay
+	let status, lower = text.LowerASCII(facts.Progress)
+	var decision = ""
+	var action = decide.Action{}
+	if facts.Replay == "" && facts.Failure == "" && ! facts.Stopped && ! facts.Revoked && facts.Changed == "" {
+		if reviewer != "" {
+			let changed = snapshot.Problem != "" || snapshot.Digest != key(launch, "digest")
+			decision, action = review.Decision(verdict, c.Config.Delegate, recorded.Rounds + 1, changed, snapshot.Milestone, t.Name, c.Config.MaintainerPaths)
+			if decision == "team" { action.Reason = "Approved by the agent team " + snapshot.Target + " " + snapshot.Digest[: 8] + "\n" + action.Reason}
+		} else if recorded.TeamChanged || (text.Contains(status, "awaiting approval") && snapshot.Problem == "") {
+			decision = "review"
+			action = decide.Action{ Kind: "review", Reason: "Spec review"}
+			if recorded.Rounds >= 2 { action = decide.Action{ Kind: "Needs you", Reason: "Two spec review rounds completed"}}
+			if snapshot.Problem != "" { action = decide.Action{ Kind: "Needs you", Reason: snapshot.Problem}}
+			let missing = settings.MissingHarness(c.Config, review.Other(t.Harness))
+			if missing != "" { action = decide.Action{ Kind: "Needs you", Reason: missing + " for spec review"}}
+		}
+	}
+	facts.Review = action
 	let next = decide.Next(facts)
+	if decision != "" {
+		if next.Kind != action.Kind{ decision = "maintainer"}
+		extra.Names = append(extra.Names, "reviewDecision")
+		extra.Values = append(extra.Values, runs.String(decision))
+		if decision == "team" {
+			let stamp = time.NowMS()
+			let copied = decisions.SaveTeam(folder, snapshot, reviewer, key(verdict, "reason"), t.Report.StartedAt, stamp)
+			if copied != "" { return copied}
+			extra.Names = append(extra.Names, "approvedAtMS")
+			extra.Values = append(extra.Values, json.Value{ Kind: json.Kind.Number, Scalar: text.FormatI64(stamp)})
+		}
+	}
 	if next.Kind == "Needs you" { retry = 0}
-	return runs.PublishResult(folder, t.Report, runThread, class, retry, facts.Failure, refused, digest, next.Kind, next.Reason, ids, spec)
+	return runs.PublishResult(folder, t.Report, runThread, class, retry, facts.Failure, refused, digest, next.Kind, next.Reason, ids, spec, extra)
 }
 
 fn ignored() -> text { return "ignored: its author or last editor is not in authors in orchestrator.json"}
 
-fn start(c board.Client, root text, snapshot board.Snapshot, t Task, reason text) -> (bool, text) {
-	if t.Number == 0 { return launch(c, root, snapshot, t, reason)}
+fn start(c board.Client, root text, snapshot board.Snapshot, t Task, reason text, reviewing bool) -> (bool, text) {
+	if t.Number == 0 { return launch(c, root, snapshot, t, reason, reviewing)}
 	let folder = runs.Folder(t.Folder, t.Number)
 	let lock, locked = fs.TryLock(folder + ".decision.lock")
 	if locked != fs.Status.Ok{ return false, ""}
@@ -320,13 +417,15 @@ fn start(c board.Client, root text, snapshot board.Snapshot, t Task, reason text
 	let current, bad = decisions.ReadDecision(folder + ".answer.json")
 	var started = false
 	var problem = bad
+	let stop, stopped = fs.Metadata(folder + ".stop.json")
+	if stopped == fs.Status.Ok && ! t.Facts.Stopped{ fs.Unlock(lock); return false, ""}
 	let prompt = decisions.Prompt(current)
-	if bad == "" && (prompt == "" || decide.Delivery(t.Facts.Replay, prompt) == reason) { started, problem = launch(c, root, snapshot, t, reason)}
+	if bad == "" && (prompt == "" || decide.Delivery(t.Facts.Replay, prompt) == reason) { started, problem = launch(c, root, snapshot, t, reason, reviewing)}
 	fs.Unlock(lock)
 	return started, problem
 }
 
-fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason text) -> (bool, text) {
+fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason text, reviewing bool) -> (bool, text) {
 	var fresh = t.Card
 	if snapshot.Project != "" {
 		let checked, invalid = board.Refresh(c, t.Card, snapshot.Project)
@@ -338,14 +437,32 @@ fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason tex
 	} else if t.Number == 0 || (t.Facts.Answer == "" && t.Facts.Approval == "") { return false, ""}
 	var harness = t.Harness
 	if t.Number == 0 { harness = fresh.Harness; if harness == "" { harness = c.Config.Harness}}
+	if reviewing { harness = review.Other(harness)}
 	if harness != "Codex" && harness != "Claude" { return false, "unknown harness " + harness}
-	if harness == "Claude" && c.Config.Claude.Executable == "" { return false, "missing claude settings"}
+	let missing = settings.MissingHarness(c.Config, harness)
+	if missing != "" { return false, missing}
 	let version = versionProblem(c, harness)
 	if version != "" { return false, version}
-	let thread = newestThread(t.Folder, t.Number)
+	var thread = newestThread(t.Folder, t.Number)
 	var prompt = reason
 	var pinned = ""
-	if thread == "" && t.Number > 0 {
+	var reviewReceipt = ""
+	if reviewing {
+		thread = ""
+		let spec = decisions.Snapshot(c.Exec, root, t.Name)
+		if spec.Problem != "" { return false, spec.Problem}
+		var values = make(map[text] text)
+		values["ISSUE"] = text.FormatI64(fresh.Number)
+		values["SPEC"] = "evadney-proj/" + spec.Target
+		values["PROGRESS"] = "evadney-proj/.agents/tasks/" + t.Name + "-progress.md"
+		let policy, encoded = json.Emit(c.Config.MaintainerPaths, json.DefaultLimits())
+		values["POLICY"] = policy
+		if c.Config.MaintainerPaths.Kind != json.Kind.Object{ values["POLICY"] = "Every path requires the maintainer."}
+		let expanded, problem = settings.ReviewPrompt(c.Exec, root, values)
+		if problem != "" { return false, problem}
+		prompt = expanded
+		reviewReceipt = "{\"reviewer\":\"" + harness + "\",\"digest\":\"" + spec.Digest + "\"}"
+	} else if thread == "" && t.Number > 0 {
 		let kickoff, status = fs.ReadText(runs.Folder(t.Folder, 1) + ".prompt", 49152)
 		if status != fs.ReadStatus.Ok{ return false, "could not read kickoff"}; prompt = kickoff
 	} else if thread == "" {
@@ -400,10 +517,11 @@ fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason tex
 	if fresh.ID != "" && fs.Publish(path.Join(t.Folder, "board.status"), [] byte(fresh.Status), true) != fs.Status.Ok{ return false, "could not record board status"}
 	if t.Number == 0 && fs.Publish(path.Join(t.Folder, "harness"), [] byte(harness), true) != fs.Status.Ok{ return false, "could not pin harness"}
 	var delivery = decide.Delivery(t.Facts.Replay, t.Facts.Answer + t.Facts.Approval)
+	if ! reviewing && t.Number > 0 && (t.Facts.Review.Kind == "continue") && delivery == "" { delivery = reason}
 	if delivery == "" && t.Number > 0 {
 		let prev = runs.Folder(t.Folder, t.Number)
 		let last, bad = readResult(prev)
-		if key(last, "class") == "lost" {
+		if key(last, "reviewer") == "" && key(last, "class") == "lost" {
 			let missed, problem = deliveryText(prev, "sent")
 			if problem != "" { return false, problem}; delivery = missed
 		}
@@ -415,7 +533,15 @@ fn launch(c board.Client, root text, snapshot board.Snapshot, t Task, reason tex
 		receipt = kind + "\n" + delivery
 	}
 	if fs.Publish(folder + ".delivery", [] byte(receipt), true) != fs.Status.Ok{ return false, "could not save answer delivery"}
-	let problem = runs.Launch(c.Exec, c.Config, harness, root, path.Dir(path.Dir(t.Folder)), t.Session, folder, thread, prompt)
+	if reviewing {
+		let stale = fs.Remove(folder + ".last")
+		if stale != fs.Status.Ok && stale != fs.Status.Missing{ return false, "could not clear unused last message"}
+		if fs.Publish(folder + ".review.json", [] byte(reviewReceipt), true) != fs.Status.Ok{ return false, "could not save review receipt"}
+	} else {
+		let removed = fs.Remove(folder + ".review.json")
+		if removed != fs.Status.Missing && removed != fs.Status.Ok{ return false, "could not clear unused review receipt"}
+	}
+	let problem = runs.Launch(c.Exec, c.Config, harness, root, path.Dir(path.Dir(t.Folder)), t.Session, folder, thread, prompt, reviewing)
 	return problem == "", problem
 }
 
@@ -637,7 +763,7 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 			waiting = "GitHub rate limit"
 			deadline = board.RetryAt(c)
 		}
-		if waiting == "" && (action.Kind == "start" || action.Kind == "continue") {
+		if waiting == "" && (action.Kind == "start" || action.Kind == "continue" || action.Kind == "review") {
 			if live >= c.Config.Agents{ waiting = "All agents busy"} else if launched || (t.Number == 0 && continuationPending) { waiting = "Next scheduling pass"} else {
 				let bytes, known = memory(c.Config)
 				if ! known { waiting = "Available memory unknown"} else if bytes < c.Config.MemoryGB * 1073741824 { waiting = "Below memory limit"}
@@ -662,12 +788,12 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 			if issue == "" { issue = record(c, root, t)}
 			if issue == "" {
 				let result, invalid = readResult(runs.Folder(t.Folder, t.Number))
-				if invalid != "" { busy = true} else if key(result, "next") == "continue" { continuationPending = true}
+				if invalid != "" { busy = true} else if key(result, "next") == "continue" || key(result, "next") == "review" { continuationPending = true}
 				if wakeAt == 0 || wakeAt > time.NowMS() + 1000 { wakeAt = time.NowMS() + 1000}; cli.Out(t.Name + " recorded run " + text.FormatI64(t.Number) + "\n")}
-		} else if action.Kind == "start" || action.Kind == "continue" {
-			let started, failure = start(c, root, snapshot, t, action.Reason)
+		} else if action.Kind == "start" || action.Kind == "continue" || action.Kind == "review" {
+			let started, failure = start(c, root, snapshot, t, action.Reason, action.Kind == "review")
 			if failure != "" {
-				if text.HasPrefix(failure, "harness version:") { problem = problems(problem, t.Name + ": " + failure); continue}
+				if action.Kind != "review" && text.HasPrefix(failure, "harness version:") { problem = problems(problem, t.Name + ": " + failure); continue}
 				if failure == ignored() { problem = problems(problem, t.Name + ": " + failure); continue}
 				if text.HasPrefix(failure, "GitHub recheck:") {
 					problem = problems(problem, t.Name + ": " + failure)
@@ -676,6 +802,7 @@ fn pass(c board.Client, root text, data text, paused text, startup bool, watches
 					busy = true
 					continue
 				}
+				if action.Kind == "review" && fs.Publish(runs.Folder(t.Folder, t.Number) + ".review.problem", [] byte(failure), true) != fs.Status.Ok{ issue = "could not save review problem"}
 				if t.Number == 0 { issue = saveStartProblem(t.Folder, failure)}
 				if issue == "" { issue = move(c, snapshot, t, "Needs you", failure)}
 			} else if started {
@@ -708,10 +835,39 @@ fn memory(config settings.Config) -> (i64, bool) {
 	return process.AvailableMemory()
 }
 
+fn checkPanel(exec authority.Capability, config settings.Config) -> (process.Handle, process.Observation) {
+	let dirs, split = text.Split(config.Path, ":", 4096)
+	for var i = 0; i < len(dirs); i ++ {
+		if ! text.HasPrefix(dirs[i], "/") { continue}
+		let executable = path.Join(dirs[i], "code")
+		let resolved, status = fs.ResolvePath(executable)
+		if status == fs.Status.Ok{ return process.Start(exec, process.Request{ Executable: executable, Directory: "/", Args: [] text { "--list-extensions"}, Environment: settings.GitEnvironment(config.Path), TimeoutMS: 3000, Stdout: process.StreamMode.Capture, StdoutBytes: 65536, Stderr: process.StreamMode.Discard})}
+	}
+	return process.Handle{}, process.Observation{ State: process.AsyncState.Terminal}
+}
+
+fn panelHint(probe mut process.Observation, handle process.Handle) {
+	if probe.State == process.AsyncState.Invalid{ return}
+	if probe.State == process.AsyncState.Pending{ let current = process.Poll(handle); probe.State = current.State; probe.Result = current.Result}
+	if probe.State == process.AsyncState.Pending{ return}
+	let result = probe.Result
+	probe.State = process.AsyncState.Invalid
+	if result.Outcome == process.Outcome.Exited && result.ExitCode == 0 {
+		let extensions, split = text.Split(text(result.Stdout), "\n", 8192)
+		for var i = 0; i < len(extensions); i ++ {
+			if text.Trim(extensions[i]) == "evadney-language.ev-orchestrator" { return}
+		}
+	}
+	cli.Err("The VS Code panel isn't installed, so you can't approve or answer with a click. Install it: see README, VS Code.\n")
+}
+
 fn runLocked(exec authority.Capability, network authority.Capability, root text, data text, poll i64, once bool) -> text {
 	var previous = ""
 	var config, invalid = settings.Load(exec, root)
 	if invalid != "" { return "fix settings on main: " + invalid}
+	let handle, started = checkPanel(exec, config)
+	var probe = started
+	panelHint(mut probe, handle)
 	var client = board.Client{ LimitFile: path.Join(data, "github.retry"), Config: config, Exec: exec, Network: network}
 	if config.Claude.Executable == "" { let version = versionProblem(client, "Codex"); if version != "" { return version}}
 	let heavy, status = fs.TryLock(path.Join(data, "heavy.lock")); if status == fs.Status.Ok{ fs.Unlock(heavy)} else if status != fs.Status.Occupied{ return "could not prepare shared heavy lock"}
@@ -725,6 +881,7 @@ fn runLocked(exec authority.Capability, network authority.Capability, root text,
 		}
 		let baseline = decisionCount(data)
 		let delayMS, problem = pass(client, root, data, paused, startup, mut watches, poll)
+		panelHint(mut probe, handle)
 		if startup && text.HasPrefix(problem, "settings:") { return problem}
 		startup = false
 		if once { return problem}
@@ -737,6 +894,7 @@ fn runLocked(exec authority.Capability, network authority.Capability, root text,
 			let before = time.NowMS()
 			time.SleepMS(delay)
 			if time.NowMS() - before > delay + 1000 { watches.Runs = make(map[text] Watch); break}
+			panelHint(mut probe, handle)
 			remaining -= delay
 			if remaining > 0 && decisionCount(data) != baseline { break}
 		}
@@ -770,6 +928,8 @@ fn Run(args[] text) -> text {
 	if failed != "" { return failed}
 	let dir, resolved = fs.ResolvePath(data)
 	if resolved != fs.Status.Ok{ return "could not resolve data directory"}
+	let worktrees = path.Join(absolute, "worktrees")
+	if dir == worktrees || text.HasPrefix(dir, worktrees + "/") { return "use a data directory outside agent worktrees"}
 	let lock, locked = runs.PollerLock(dir)
 	if locked != fs.Status.Ok{ return "could not acquire up.lock; another up may be running"}
 	let result = runLocked(exec, network, absolute, dir, poll, once)

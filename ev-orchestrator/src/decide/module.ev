@@ -14,6 +14,8 @@ type Facts struct {
 	Decided bool
 	Answer text
 	Approval text
+	Review Action
+	Revoked bool
 	Stopped bool
 	Changed text
 	SpecProblem text
@@ -67,16 +69,18 @@ fn Next(f Facts) -> Action{
 	if withdrawn || f.Card == "Landed" { return Action{ Kind: "wait"}}
 	if f.Answer != "" { return resume(f, Delivery(f.Replay, f.Answer))}
 	if f.Approval != "" { return resume(f, Delivery(f.Replay, f.Approval))}
+	if f.Revoked{ return Action{ Kind: "Needs you", Reason: "Team approval withdrawn. Spec awaiting maintainer approval."}}
 	if f.Stopped{ return Action{ Kind: "Needs you", Reason: "You stopped it"}}
 	if f.Changed != "" { return Action{ Kind: "Needs you", Reason: f.Changed}}
 	if f.RetryAt > 0 {
 		if(!f.Decided && f.Runs - f.Free >= 20) || f.SinceDecision >= 20 { return Action{ Kind: "Needs you", Reason: "20 runs"}}
-		if f.RetryAt > f.Now{ return Action{ Kind: "wait", Reason: f.Failure}}; return resume(f, "Continue from your progress file.")
+		if f.RetryAt > f.Now{ return Action{ Kind: "wait", Reason: f.Failure}}; if f.Review.Kind == "review" { if f.Busy{ return Action{ Kind: "wait"}}; return f.Review}; return resume(f, "Continue from your progress file.")
 	}
 	if f.Replay != "" && f.Failure == "" { return resume(f, f.Replay)}
 	if f.Card == "Queued" { return resume(f, "Requeued by the maintainer. This is not an approval.")}
 	if f.Failure != "" { return Action{ Kind: "Needs you", Reason: f.Failure}}
 	if(!f.Decided && f.Runs - f.Free >= 20) || f.SinceDecision >= 20 { return Action{ Kind: "Needs you", Reason: "20 runs"}}
+	if f.Review.Kind != "" { if f.Busy && (f.Review.Kind == "review" || f.Review.Kind == "continue") { return Action{ Kind: "wait"}}; return f.Review}
 	if f.Unchanged{ return Action{ Kind: "Needs you", Reason: "progress unchanged for three runs"}}
 	let status, lowered = text.LowerASCII(text.Trim(f.Progress))
 	// This comes after the limits, so an agent that never commits its spec stops.

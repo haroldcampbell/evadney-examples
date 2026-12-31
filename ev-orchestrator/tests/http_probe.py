@@ -25,6 +25,7 @@ artifact = str(Path(directory) / "screen.evb")
 root = Path(directory) / "root"
 tasks = root / "evadney-proj/.agents/tasks"
 tasks.mkdir(parents=True)
+(root/"worktrees/a").mkdir(parents=True)
 progress = tasks / "a-progress.md"
 progress.write_text("Status: blocked\nMilestone: specs/example.md\nUpdated: now\n## Waiting on the maintainer\n- choose\n")
 env = dict(os.environ, HOME=directory, TMPDIR=directory, EV_CAPABILITIES="network")
@@ -116,9 +117,9 @@ try:
         assert first.event(1.15) is None
         assert second.event(.05) is None
         start = time.monotonic()
-        progress.write_text(progress.read_text().replace("choose", "changed question"))
-        assert "changed question" in first.event()
-        assert "changed question" in second.event()
+        progress.write_text(progress.read_text().replace("Updated: now", "Updated: changed time"))
+        assert "changed time" in first.event()
+        assert "changed time" in second.event()
         assert time.monotonic() - start < 2
         assert first.event(16).startswith(": keepalive")
     elif mode == "25":

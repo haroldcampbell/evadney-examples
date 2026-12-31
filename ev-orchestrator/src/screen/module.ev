@@ -282,7 +282,7 @@ function controls(article, item, group) {
   if (group === 'NEEDS YOU' || group === 'Ready to land') {
     actions.push('answer');
     if (item.code && (/awaiting approval/i.test(item.status) || (item.changed || []).length)) actions.push('approve');
-  } else if (group === 'Working' && /is unrecorded$/.test(item.reason)) actions.push('stop');
+  } else if ((group === 'Working' && /is unrecorded$/.test(item.reason)) || (group === 'Decided without you' && item.canStop)) actions.push('stop');
   for (const file of item.changed || []) {
     const link = node(embedded ? 'button' : 'p', 'path', file);
     if (embedded) {
@@ -303,7 +303,7 @@ function controls(article, item, group) {
   }
   for (const kind of actions) {
     const code = kind === 'approve' ? item.code : '';
-    if (code) article.append(detail('Spec', item.folder + ' · ' + code));
+    if (code) article.append(detail('Spec', (item.specTarget || item.folder) + ' · ' + code));
     if (!embedded) {
       article.append(node('code', '', terminal + kind + options + ' ' + item.agent + (code ? ' ' + code : kind === 'answer' ? ' "YOUR ANSWER"' : '')));
       continue;
@@ -329,12 +329,20 @@ function itemCard(item, important, group) {
   const article = node('article', important ? 'item important' : 'item');
   const heading = node('h3', '', item.agent || 'Unknown agent');
   article.append(heading);
+  if (group === 'Agents run by hand') {
+    article.append(detail('Status',item.status),detail('Updated',item.updated));
+    return article;
+  }
   const asks = item.question && item.question !== 'nothing';
   if (asks) article.append(node('p', 'question', item.question));
+  if (item.reviewer) article.append(detail('Reviewer', item.reviewer));
+  if (item.verdict) article.append(detail('Verdict', item.verdict + ' (' + item.class + ')'));
+  if (item.approvedAtMS) article.append(detail('Approved', new Date(item.approvedAtMS).toLocaleString()));
   if (item.retryAtMS) article.append(detail('Next try', new Date(item.retryAtMS).toLocaleString()));
   if (item.reason) article.append(detail('Reason', item.reason));
   article.append(detail('Status', item.status), milestone(item.milestone, item.agent));
   article.append(detail('Updated', item.updated));
+  if (item.wants) article.append(detail('Wants',item.wants));
   controls(article,item,group);
   return article;
 }
@@ -368,8 +376,10 @@ function render(report) {
   const fragment = document.createDocumentFragment();
   fragment.append(
     group('NEEDS YOU', report.needsYou || [], true, false),
+    group('Agents run by hand', report.agentsRunByHand || [], false, false),
     group('Working', report.working || [], false, false),
     group('Waiting', report.waiting || [], false, false),
+    group('Decided without you', report.decidedWithoutYou || [], false, false),
     group('Ready to land', report.readyToLand || [], false, false),
     group('Landed', report.landed || [], false, true)
   );
